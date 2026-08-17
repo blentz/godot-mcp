@@ -877,11 +877,22 @@ regions are therefore reproduced exactly, character for character, rather than r
 - Test: `tests/scene/model.test.ts`, `tests/scene/roundtrip.test.ts`
 - Create: `tests/fixtures/scenes/` (corpus)
 
+> **Amended after review.** The interfaces below were corrected during Task 6's review, which found three
+> defects in the original draft: `project.godot`'s no-space `key=value` lines were never parsed; raw lines
+> sitting between two entries were hoisted to the end of the block, breaking byte-exactness; and CRLF files
+> collapsed into one untyped block. The shape below is what actually shipped, and Tasks 10, 12, 13, 15 and
+> 16 have been amended to match. **Construction pattern for every task that builds a block: create it with
+> `trailing: []`, add entries with `setEntry`, then call `ensureTrailingBlankLine`.** Never write
+> `trailing: [""]` on a block that has entries — under the corrected semantics that puts the blank line
+> between the heading and the first entry.
+
 **Interfaces:**
 - Consumes: nothing (pure module — no imports from `core/`)
 - Produces:
-  - `interface SceneEntry { key: string; value: string }`
-  - `interface SceneBlock { raw: string | null; type: string | null; attrs: Record<string, string>; entries: SceneEntry[]; trailing: string[] }`
+  - `interface SceneEntry { key: string; sep: string; value: string; after: string[] }` — `sep` is the literal key/value separator preserved verbatim (`" = "` in scenes, `"="` in `project.godot`); `after` holds the raw lines following that entry
+  - `interface SceneBlock { raw: string | null; type: string | null; attrs: Record<string, string>; entries: SceneEntry[]; trailing: string[]; lineEnding?: "\n" | "\r\n" }` — `trailing` means the non-entry lines between the heading and the FIRST entry, or all non-entry lines when the block has none; `lineEnding` is stamped on every parsed block and absent on blocks built from scratch
+  - `function blockTail(block: SceneBlock): string[]` — the array a line appended at the very end of the block belongs to
+  - `function ensureTrailingBlankLine(block: SceneBlock): void`
   - `function parseSceneFile(text: string): SceneBlock[]`
   - `function serializeSceneFile(blocks: SceneBlock[]): string`
   - `function quote(v: string): string` / `function unquote(v: string | undefined): string | null`
@@ -1918,12 +1929,18 @@ describe("makeNodeBlock", () => {
     expect(serializeSceneFile([block])).toBe('[node name="Can" parent="."]\n');
   });
 
-  it("carries entries", () => {
+  it("carries properties as well-formed entries", () => {
     const block = makeNodeBlock({
       name: "Lamp", type: "Light2D", parent: ".",
-      entries: [{ key: "energy", value: "0.5" }],
+      properties: { energy: "0.5" },
     });
     expect(serializeSceneFile([block])).toContain("energy = 0.5");
+    expect(block.entries[0]).toEqual({ key: "energy", sep: " = ", value: "0.5", after: [] });
+  });
+
+  it("puts the trailing blank line after the last entry, not after the heading", () => {
+    const block = makeNodeBlock({ name: "Lamp", type: "Light2D", parent: ".", properties: { energy: "0.5" } });
+    expect(serializeSceneFile([block])).toBe('[node name="Lamp" type="Light2D" parent="."]\nenergy = 0.5\n');
   });
 });
 
@@ -1982,20 +1999,24 @@ Expected: FAIL — cannot resolve `../../src/scene/edit.js`
 
 ```ts
 // src/scene/edit.ts
-import { quote, type SceneBlock, type SceneEntry } from "./model.js";
+import { quote, setEntry, ensureTrailingBlankLine, type SceneBlock } from "./model.js";
 import { buildNodeTree, descendantsOf, findNode } from "./tree.js";
 
 export function makeNodeBlock(args: {
   name: string;
   type?: string;
   parent: string;
-  entries?: SceneEntry[];
+  properties?: Record<string, string>;
 }): SceneBlock {
   const attrs: Record<string, string> = { name: quote(args.name) };
   if (args.type) attrs.type = quote(args.type);
   attrs.parent = quote(args.parent);
 
-  return { raw: null, type: "node", attrs, entries: args.entries ?? [], trailing: [""] };
+  const block: SceneBlock = { raw: null, type: "node", attrs, entries: [], trailing: [] };
+  // setEntry builds a well-formed SceneEntry and picks the right separator.
+  for (const [key, value] of Object.entries(args.properties ?? {})) setEntry(block, key, value);
+  ensureTrailingBlankLine(block);
+  return block;
 }
 
 export function insertNodeBlock(blocks: SceneBlock[], block: SceneBlock): void {
@@ -2009,7 +2030,7 @@ export function insertNodeBlock(blocks: SceneBlock[], block: SceneBlock): void {
   const at = firstConnection !== -1 ? firstConnection : lastNode !== -1 ? lastNode + 1 : blocks.length;
 
   const previous = blocks[at - 1];
-  if (previous && previous.trailing.at(-1) !== "") previous.trailing.push("");
+  if (previous) ensureTrailingBlankLine(previous);
 
   blocks.splice(at, 0, block);
 }
@@ -2066,8 +2087,7 @@ export function registerSceneEditTools(server: McpServer): void {
           throw new GodotMcpError("NODE_NOT_FOUND", `A node already exists at "${newPath}" in ${scene}.`);
         }
 
-        const entries = Object.entries(properties ?? {}).map(([key, value]) => ({ key, value }));
-        insertNodeBlock(blocks, makeNodeBlock({ name, type, parent, entries }));
+        insertNodeBlock(blocks, makeNodeBlock({ name, type, parent, properties }));
 
         const result = await writeSceneFile(root, scene, blocks, dry_run);
         return ok({ ...result, node: newPath });
@@ -3391,7 +3411,8 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
 import { resolveInProject } from "../core/paths.js";
 import {
-  parseSceneFile, serializeSceneFile, getEntry, setEntry, removeEntry, quote, unquote, type SceneBlock,
+  parseSceneFile, serializeSceneFile, setEntry, removeEntry, ensureTrailingBlankLine, quote, unquote,
+  type SceneBlock,
 } from "../scene/model.js";
 import { writeTextFile, type WriteResult } from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
@@ -3428,16 +3449,27 @@ function splitSetting(key: string): { section: string | null; entryKey: string }
 }
 
 function findOrCreateSection(blocks: SceneBlock[], section: string | null): SceneBlock {
-  if (section === null) return blocks[0];
+  // Top-level keys live in the preamble: the leading block with no heading. A real project.godot
+  // always opens with `config_version=N`, so its preamble is non-empty and is retained by the
+  // parser. Guard anyway rather than trusting blocks[0] to be headingless.
+  if (section === null) {
+    const preamble = blocks[0];
+    if (preamble && preamble.type === null) return preamble;
+    const fresh: SceneBlock = { raw: null, type: null, attrs: {}, entries: [], trailing: [] };
+    blocks.unshift(fresh);
+    return fresh;
+  }
+
   const existing = blocks.find((b) => b.type === section);
   if (existing) return existing;
 
+  // Godot writes a blank line between a section heading and its first key, so this block keeps
+  // `trailing: [""]` — under the corrected model, `trailing` is exactly the lines that sit
+  // between the heading and the first entry.
   const block: SceneBlock = { raw: null, type: section, attrs: {}, entries: [], trailing: [""] };
   const previous = blocks.at(-1);
-  if (previous && previous.trailing.at(-1) !== "") previous.trailing.push("");
+  if (previous) ensureTrailingBlankLine(previous);
   blocks.push(block);
-  // Godot writes a blank line between the section heading and its first key.
-  block.trailing = [""];
   return block;
 }
 
@@ -3742,7 +3774,9 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
 import { resolveInProject } from "../core/paths.js";
-import { parseSceneFile, serializeSceneFile, getAttr, quote, type SceneBlock } from "../scene/model.js";
+import {
+  parseSceneFile, serializeSceneFile, getAttr, setEntry, ensureTrailingBlankLine, quote, type SceneBlock,
+} from "../scene/model.js";
 import { writeTextFile, type WriteResult } from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
@@ -3767,13 +3801,11 @@ export async function createResource(
     entries: [],
     trailing: [""],
   };
-  const body: SceneBlock = {
-    raw: null,
-    type: "resource",
-    attrs: {},
-    entries: Object.entries(properties).map(([key, value]) => ({ key, value })),
-    trailing: [""],
-  };
+  // Build the body with setEntry so each entry is well-formed, then put the file's final
+  // newline after the last entry rather than between the heading and the first entry.
+  const body: SceneBlock = { raw: null, type: "resource", attrs: {}, entries: [], trailing: [] };
+  for (const [key, value] of Object.entries(properties)) setEntry(body, key, value);
+  ensureTrailingBlankLine(body);
 
   return writeTextFile(projectRoot, resPath, serializeSceneFile([header, body]), dryRun);
 }
