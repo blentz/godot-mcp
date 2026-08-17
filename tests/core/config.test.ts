@@ -65,4 +65,27 @@ describe("filesystem discovery", () => {
     const got = resolveBinaryPath({ env: {}, projectRoot: path.join(tmp, "game") });
     expect(got).toContain("Godot_v4.7-stable_mono_linux.x86_64");
   });
+
+  it("skips unreadable directories and continues discovery", () => {
+    const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-test-unreadable-"));
+    try {
+      fs.mkdirSync(path.join(tmp2, "game", "vendor", "readable"), { recursive: true });
+      fs.mkdirSync(path.join(tmp2, "game", "vendor", "unreadable"), { recursive: true });
+      fs.writeFileSync(path.join(tmp2, "game", "project.godot"), "config_version=5\n");
+
+      const bin = path.join(tmp2, "game", "vendor", "readable", "Godot_v4.7-stable_mono_linux.x86_64");
+      fs.writeFileSync(bin, "#!/bin/sh\n");
+      fs.chmodSync(bin, 0o755);
+
+      const unreachable = path.join(tmp2, "game", "vendor", "unreadable");
+      fs.chmodSync(unreachable, 0o000);
+
+      const found = findVendoredBinary(path.join(tmp2, "game"));
+      expect(found).toContain("Godot_v4.7-stable_mono_linux.x86_64");
+
+      fs.chmodSync(unreachable, 0o755);
+    } finally {
+      fs.rmSync(tmp2, { recursive: true, force: true });
+    }
+  });
 });
