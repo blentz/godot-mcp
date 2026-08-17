@@ -129,14 +129,40 @@ describe("interleaved non-entry lines", () => {
 });
 
 describe("CRLF files", () => {
+  const CRLF_TEXT = '[gd_scene load_steps=1 format=3]\r\n\r\n[node name="A" type="Node"]\r\nx = 1\r\n';
+
   it("round-trips a uniformly-CRLF file and still parses headings and entries", () => {
-    const text = '[gd_scene load_steps=1 format=3]\r\n\r\n[node name="A" type="Node"]\r\nx = 1\r\n';
-    const blocks = parseSceneFile(text);
-    expect(serializeSceneFile(blocks)).toBe(text);
+    const blocks = parseSceneFile(CRLF_TEXT);
+    expect(serializeSceneFile(blocks)).toBe(CRLF_TEXT);
     const header = blocks.find((b) => b.type === "gd_scene")!;
     expect(getAttr(header, "load_steps")).toBe("1");
     const node = blocks.find((b) => b.type === "node")!;
     expect(getEntry(node, "x")).toBe("1");
+  });
+
+  it("survives blocks.filter(() => true) and still serializes with CRLF", () => {
+    const blocks = parseSceneFile(CRLF_TEXT);
+    const filtered = blocks.filter(() => true);
+    expect(serializeSceneFile(filtered)).toBe(CRLF_TEXT);
+  });
+
+  it("survives [...blocks] and still serializes with CRLF", () => {
+    const blocks = parseSceneFile(CRLF_TEXT);
+    const spread = [...blocks];
+    expect(serializeSceneFile(spread)).toBe(CRLF_TEXT);
+  });
+
+  it("still serializes remaining blocks with CRLF after some blocks are filtered out", () => {
+    const blocks = parseSceneFile(CRLF_TEXT);
+    const onlyNode = blocks.filter((b) => b.type === "node");
+    expect(serializeSceneFile(onlyNode)).toBe('[node name="A" type="Node"]\r\nx = 1\r\n');
+  });
+
+  it("serializes an array of blocks built entirely from scratch with LF", () => {
+    const blocks: ReturnType<typeof parseSceneFile> = [
+      { raw: '[node name="A" type="Node"]', type: "node", attrs: {}, entries: [{ key: "x", sep: " = ", value: "1", after: [] }], trailing: [] },
+    ];
+    expect(serializeSceneFile(blocks)).toBe('[node name="A" type="Node"]\nx = 1');
   });
 });
 

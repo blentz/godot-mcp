@@ -23,6 +23,13 @@ export interface SceneBlock {
    * — see `blockTail` for the array that currently represents "the end of this block".
    */
   trailing: string[];
+  /**
+   * Line ending detected when this block was parsed ("\n" or "\r\n"). Set by parseSceneFile
+   * on every block it produces, so it survives even if a caller keeps only some blocks.
+   * Absent on blocks built from scratch (a later task constructing a SceneBlock by hand);
+   * serializeSceneFile treats a missing value as "\n".
+   */
+  lineEnding?: "\n" | "\r\n";
 }
 
 const HEADING = /^\[([a-z_]+)(?:\s+(.*))?\]$/;
@@ -95,25 +102,10 @@ function analyzeLineEndings(text: string): { ending: "\n" | "\r\n"; lines: strin
   return { ending: "\r\n", lines };
 }
 
-// The line ending detected for a parsed file is carried on the returned SceneBlock[] itself
-// (as a non-enumerable symbol-keyed property) rather than in a module-level WeakMap. A
-// WeakMap would tie the ending to object identity via a second, hidden piece of module
-// state that every caller has to know to keep in sync — if a block array were ever cloned
-// or reconstructed, the map lookup would silently miss and fall back to a wrong default.
-// Attaching the value directly to the array keeps it traveling with the data by construction,
-// stays invisible to normal array iteration/serialization (JSON.stringify, for...of, map/filter
-// spreading into a new array), and needs no exported mutator surface beyond the getter below.
-const LINE_ENDING = Symbol("sceneFileLineEnding");
-
-/** The line ending ("\n" or "\r\n") recorded for a SceneBlock[] returned by parseSceneFile. Defaults to "\n". */
-export function getLineEnding(blocks: SceneBlock[]): "\n" | "\r\n" {
-  return (blocks as unknown as Record<symbol, "\n" | "\r\n">)[LINE_ENDING] ?? "\n";
-}
-
 export function parseSceneFile(text: string): SceneBlock[] {
   const { ending, lines } = analyzeLineEndings(text);
   const blocks: SceneBlock[] = [];
-  let current: SceneBlock = { raw: null, type: null, attrs: {}, entries: [], trailing: [] };
+  let current: SceneBlock = { raw: null, type: null, attrs: {}, entries: [], trailing: [], lineEnding: ending };
   let pending: SceneEntry | null = null;
   let depth = 0;
 
@@ -143,7 +135,7 @@ export function parseSceneFile(text: string): SceneBlock[] {
       if (blocks.length > 0 || current.entries.length > 0 || current.trailing.length > 0) {
         blocks.push(current);
       }
-      current = { raw: line, type: heading[1], attrs: parseAttrs(heading[2]), entries: [], trailing: [] };
+      current = { raw: line, type: heading[1], attrs: parseAttrs(heading[2]), entries: [], trailing: [], lineEnding: ending };
       continue;
     }
 
@@ -160,7 +152,6 @@ export function parseSceneFile(text: string): SceneBlock[] {
   }
 
   blocks.push(current);
-  Object.defineProperty(blocks, LINE_ENDING, { value: ending, enumerable: false, configurable: true });
   return blocks;
 }
 
@@ -173,7 +164,7 @@ function renderHeading(block: SceneBlock): string {
 }
 
 export function serializeSceneFile(blocks: SceneBlock[]): string {
-  const ending = getLineEnding(blocks);
+  const ending = blocks.find((b) => b.lineEnding)?.lineEnding ?? "\n";
   const out: string[] = [];
   for (const block of blocks) {
     if (block.type !== null || block.raw !== null) out.push(renderHeading(block));
