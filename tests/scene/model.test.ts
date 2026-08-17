@@ -1,7 +1,11 @@
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import {
   parseSceneFile, serializeSceneFile, getAttr, setAttr, getEntry, setEntry, removeEntry, quote, unquote,
 } from "../../src/scene/model.js";
+
+const FIXTURES = path.join(import.meta.dirname, "../fixtures/scenes");
 
 const SAMPLE = `[gd_scene load_steps=2 format=3 uid="uid://c2kuk5yuiage8"]
 
@@ -72,7 +76,7 @@ describe("mutation helpers", () => {
     const blocks = parseSceneFile(SAMPLE);
     const panel = blocks.find((b) => getAttr(b, "name") === "Panel")!;
     setEntry(panel, "modulate", "Color(1, 1, 1, 1)");
-    expect(panel.entries.at(-1)).toEqual({ key: "modulate", value: "Color(1, 1, 1, 1)" });
+    expect(panel.entries.at(-1)).toEqual({ key: "modulate", sep: " = ", value: "Color(1, 1, 1, 1)", after: [] });
   });
 
   it("removeEntry drops the key", () => {
@@ -89,5 +93,73 @@ describe("quote helpers", () => {
   });
   it("leaves unquoted tokens alone", () => {
     expect(unquote("3")).toBe("3");
+  });
+});
+
+describe("no-space key=value (project.godot style)", () => {
+  it("parses config_version from a project.godot-shaped string", () => {
+    const text = `config_version=5\n\n[application]\n\nconfig/name="Pyro3"\n`;
+    const blocks = parseSceneFile(text);
+    const preamble = blocks.find((b) => getEntry(b, "config_version") !== undefined)!;
+    expect(getEntry(preamble, "config_version")).toBe("5");
+    const app = blocks.find((b) => b.type === "application")!;
+    expect(getEntry(app, "config/name")).toBe('"Pyro3"');
+  });
+
+  it("parses config_version and config/name from the real project.godot fixture", () => {
+    const text = fs.readFileSync(path.join(FIXTURES, "project.godot.txt"), "utf8");
+    const blocks = parseSceneFile(text);
+    const preamble = blocks.find((b) => getEntry(b, "config_version") !== undefined)!;
+    expect(getEntry(preamble, "config_version")).toBe("5");
+    const app = blocks.find((b) => b.type === "application")!;
+    expect(getEntry(app, "config/name")).toBe('"Pyro III"');
+  });
+});
+
+describe("interleaved non-entry lines", () => {
+  it("keeps a blank line between two entries in place on round-trip", () => {
+    const text = '[node name="A" type="Node"]\na = 1\n\nb = 2\n';
+    expect(serializeSceneFile(parseSceneFile(text))).toBe(text);
+  });
+
+  it("keeps a comment line between two entries in place on round-trip", () => {
+    const text = '[node name="A" type="Node"]\na = 1\n; a comment\nb = 2\n';
+    expect(serializeSceneFile(parseSceneFile(text))).toBe(text);
+  });
+});
+
+describe("CRLF files", () => {
+  it("round-trips a uniformly-CRLF file and still parses headings and entries", () => {
+    const text = '[gd_scene load_steps=1 format=3]\r\n\r\n[node name="A" type="Node"]\r\nx = 1\r\n';
+    const blocks = parseSceneFile(text);
+    expect(serializeSceneFile(blocks)).toBe(text);
+    const header = blocks.find((b) => b.type === "gd_scene")!;
+    expect(getAttr(header, "load_steps")).toBe("1");
+    const node = blocks.find((b) => b.type === "node")!;
+    expect(getEntry(node, "x")).toBe("1");
+  });
+});
+
+describe("setEntry separator inference", () => {
+  it("infers a no-space separator on a project.godot-style block", () => {
+    const blocks = parseSceneFile("[application]\nconfig_version=5\n");
+    const app = blocks.find((b) => b.type === "application")!;
+    setEntry(app, "new_key", "1");
+    expect(app.entries.find((e) => e.key === "new_key")?.sep).toBe("=");
+  });
+
+  it("infers ' = ' separator on a .tscn-style block", () => {
+    const blocks = parseSceneFile(SAMPLE);
+    const panel = blocks.find((b) => getAttr(b, "name") === "Panel")!;
+    setEntry(panel, "new_key", "1");
+    expect(panel.entries.find((e) => e.key === "new_key")?.sep).toBe(" = ");
+  });
+
+  it("updating an existing entry preserves its original separator even if a sep is passed", () => {
+    const blocks = parseSceneFile("[application]\nconfig_version=5\n");
+    const app = blocks.find((b) => b.type === "application")!;
+    setEntry(app, "config_version", "6", " = ");
+    expect(app.entries.find((e) => e.key === "config_version")?.sep).toBe("=");
+    expect(getEntry(app, "config_version")).toBe("6");
   });
 });
