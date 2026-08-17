@@ -1,0 +1,70 @@
+# Godot MCP — Capability Matrix
+
+Empirical validation of every questionable capability before it is committed to the design.
+No tool in this server is built on an assumption; each row below was measured, not inferred.
+
+**Environment measured**
+
+| Item | Value |
+|---|---|
+| Godot binary | `pyro3/vendor/Godot_v4.7-stable_mono_linux_x86_64/Godot_v4.7-stable_mono_linux.x86_64` |
+| Version string | `4.7.stable.mono.official.5b4e0cb0f` |
+| Contrast binary | `/usr/bin/godot` → `4.7.1.stable.fedora.a13da4feb` (GDScript-only) |
+| Display | X11 (`DISPLAY=:0`), Wayland session present; **no Xvfb installed** |
+| GPU | AMD Radeon 610M (RADV RAPHAEL_MENDOCINO), Vulkan 1.4.354 |
+| .NET | net10.0 |
+| Probe date | 2026-08-17 |
+
+## Results
+
+| # | Capability | Verdict | Evidence |
+|---|---|---|---|
+| P1 | Headless screenshot | **FAIL** | `--headless` uses the dummy rendering driver. `get_viewport().get_texture().get_image()` returns null; engine logs `ERROR: Parameter "t" is null.` No PNG written. |
+| P2 | Windowed screenshot | **PASS** | With a real display, `DisplayServer` reports X11, adapter reports the AMD GPU, and a 320x240 PNG is written with the expected fill colour. Verified visually, not just by file size. |
+| P3 | `.tscn`/`.tres`/`project.godot` round-trip | **PASS** | A ~90-line block/key parser re-serialized 16/16 files byte-identically across the pyro3 and ee0pdt projects, including multi-line bracketed values. |
+| P4 | C# member introspection | **PASS** | Loading a `.cs` as a `CSharpScript` and calling `get_script_property_list()`, `get_script_signal_list()`, and `get_instance_base_type()` returns exports with Variant type and hint, signals, and the base class. No Roslyn or reflection needed. Requires a built assembly. |
+| P5 | Offline API docs | **PASS** | `--headless --doctool <dir> --no-docbase` exits 0 and emits 1037 class XML files. |
+| P5b | C# API names | **PASS** | `GodotSharp/Api/Release/GodotSharp.xml` ships exact PascalCase C# signatures — better than mapping doctool's snake_case names heuristically. |
+| P6 | Shader compile errors | **PASS (headless too)** | The dummy renderer still parses shader source. Assigning a broken shader to a `ShaderMaterial` emits `SHADER ERROR: <message>` with a caret-annotated source excerpt and a line number. Headless omits the `res://` path in the location field; windowed includes it. |
+| P7 | Input replay | **PASS** | `InputMap.add_action` + `Input.parse_input_event` works headless. An injected key press was observed the following frame as `pressed=true just_pressed=true strength=1.0`, and release was observed correctly. |
+| P8 | C# runtime stack traces | **PASS** | An exception thrown in `_Ready()` produces a full trace on stderr including the absolute source path and line number (`ProbeThrow.cs:line 16`), plus the Godot bridge frames. |
+| P9 | Mono binary detection | **PASS** | The `--version` string contains `.mono.`, and the distribution ships a sibling `GodotSharp/` directory. Both discriminate a mono build from the GDScript-only Fedora build without running a compile. |
+| P10 | `--build-solutions` diagnostics | **FAIL (partial)** | On a C# compile error, `--build-solutions` reports only `ERROR: An EditorPlugin build callback failed.` and `the build callback failed. Aborting.` — no error code, file, or line. `dotnet build` on the same broken source yields fully structured diagnostics: `<abs-path>(line,col): error CS0029: <message> [<csproj>]`. |
+| P11 | GDScript validation | **PASS** | `--check-only -s <script>` emits `SCRIPT ERROR: Parse Error: <message>` with `at: GDScript::reload (res://broken.gd:5)` — file and line are parseable. Exit-code behaviour was not cleanly measured (the probe piped output, so `$?` reflected the pipeline, not Godot); diagnostics must be taken from stderr, not the exit status, until that is re-measured. |
+
+## Design consequences
+
+1. **Screenshots require a display.** There is no headless path. The tool must require either an existing
+   display or a virtual one, must detect which is available, and must fail with an actionable message rather
+   than silently returning a blank image. Xvfb is not currently installed on this machine.
+2. **The scene file layer can be a real parser-writer, not a text patcher.** Byte-exact round-trip on every
+   real file tested means edits can be modelled structurally while leaving untouched regions identical.
+   Round-trip fidelity must become a permanent test over a corpus of scene files, not a one-time probe.
+3. **C# introspection goes through Godot, not through Roslyn.** This removes an entire dependency, at the
+   cost of requiring a successful build first — so the introspection tool must report "assembly not built"
+   as a distinct, recoverable state.
+4. **Build diagnostics come from `dotnet build`, never from `--build-solutions`.** Godot's own build wrapper
+   discards the compiler output that makes an error actionable. `--build-solutions` remains useful only for
+   producing the artifacts Godot itself expects.
+5. **Shader validation works headless**, so it belongs in CI alongside the logic tests rather than in the
+   display-dependent tier.
+6. **Input replay needs no modification to the target project.** Actions can be registered at runtime and
+   events injected on a frame schedule, observed the following frame.
+
+## Reproducing
+
+The probe scripts that produced these results are committed under `scripts/probe/`:
+
+| File | Probes |
+|---|---|
+| `roundtrip.js` | P3 — run as `node roundtrip.js <project-dir>…`; prints byte-identical count and first differing line per failure |
+| `shot.gd` | P1, P2 — run as `godot [--headless] --path <proj> -s shot.gd` with `PROBE_OUT` set to the target PNG |
+| `probe_introspect.gd` | P4, P8 — requires `fixtures/ProbeThrow.cs` copied into the target project and built |
+| `probe_input.gd` | P7 — run headless against any project |
+| `fixtures/bad.gdshader` | P6 — a deliberately broken shader |
+| `fixtures/ProbeThrow.cs` | P4, P8, P10 — exports, a signal, and a throwing `_Ready` |
+
+A single-command runner is not yet written; it lands with the phase 0 test harness, at which point the
+probes become part of the test suite.
+
+The matrix is version-specific. Regenerate it when targeting a different Godot release.
