@@ -1,0 +1,103 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[application]
+
+config/name="Pyro III"
+run/main_scene="res://scenes/MainMenu.tscn"
+config/features=PackedStringArray("4.7", "C#", "Forward Plus")
+
+[autoload]
+
+Settings="*res://autoload/Settings.cs"
+GameState="*res://autoload/GameState.cs"
+TuningStore="*res://autoload/TuningStore.cs"
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="keep"
+
+[dotnet]
+
+project/assembly_name="Pyro3"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/godot_mcp/plugin.cfg")
+
+[input]
+
+move_up={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 87,
+"resource_local_to_scene": false
+}]
+}
+move_down={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 83,
+"resource_local_to_scene": false
+}]
+}
+move_left={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 65,
+"resource_local_to_scene": false
+}]
+}
+move_right={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 68,
+"resource_local_to_scene": false
+}]
+}
+ignite={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 70,
+"resource_local_to_scene": false
+}]
+}
+grab={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 4194325,
+"resource_local_to_scene": false
+}]
+}
+pour={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 32,
+"resource_local_to_scene": false
+}]
+}
+menu={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 4194305,
+"resource_local_to_scene": false
+}]
+}

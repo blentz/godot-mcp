@@ -1,0 +1,6 @@
+[gd_scene format=3]
+
+[node name="Flame" type="GPUParticles2D"]
+amount = 16
+lifetime = 0.5
+emitting = false
