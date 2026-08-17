@@ -1,19 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
+import { registerStatusTools } from "./tools/status.js";
 
 export function createServer(): McpServer {
   const server = new McpServer({ name: "godot-mcp", version: "0.1.0" });
-
-  server.registerTool(
-    "godot_status",
-    {
-      description: "Report the resolved Godot environment: binary, version, mono, display, project root.",
-      inputSchema: { project: z.string().optional() },
-    },
-    async () => ({ content: [{ type: "text", text: JSON.stringify({ ok: true }) }] })
-  );
-
+  registerStatusTools(server);
   return server;
 }
 
