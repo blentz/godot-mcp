@@ -1,0 +1,68 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseVersionString, findProjectRoot, findVendoredBinary, resolveBinaryPath } from "../../src/core/config.js";
+
+describe("parseVersionString", () => {
+  it("detects a mono build", () => {
+    expect(parseVersionString("4.7.stable.mono.official.5b4e0cb0f")).toEqual({
+      version: "4.7.stable.mono.official.5b4e0cb0f",
+      isMono: true,
+    });
+  });
+
+  it("detects a non-mono build", () => {
+    expect(parseVersionString("4.7.1.stable.fedora.a13da4feb")).toEqual({
+      version: "4.7.1.stable.fedora.a13da4feb",
+      isMono: false,
+    });
+  });
+
+  it("trims surrounding whitespace and newlines", () => {
+    expect(parseVersionString("  4.7.stable.mono.official.x \n").isMono).toBe(true);
+  });
+});
+
+describe("filesystem discovery", () => {
+  let tmp: string;
+
+  beforeAll(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-test-"));
+    fs.mkdirSync(path.join(tmp, "game", "actors"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "game", "project.godot"), "config_version=5\n");
+    fs.mkdirSync(path.join(tmp, "game", "vendor", "Godot_v4.7-stable_mono_linux_x86_64"), { recursive: true });
+    const bin = path.join(tmp, "game", "vendor", "Godot_v4.7-stable_mono_linux_x86_64", "Godot_v4.7-stable_mono_linux.x86_64");
+    fs.writeFileSync(bin, "#!/bin/sh\n");
+    fs.chmodSync(bin, 0o755);
+  });
+
+  afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  it("walks upward to find project.godot", () => {
+    expect(findProjectRoot(path.join(tmp, "game", "actors"))).toBe(path.join(tmp, "game"));
+  });
+
+  it("returns null when there is no project above", () => {
+    expect(findProjectRoot(os.tmpdir())).toBe(null);
+  });
+
+  it("finds a vendored binary", () => {
+    const found = findVendoredBinary(path.join(tmp, "game"));
+    expect(found).toContain("Godot_v4.7-stable_mono_linux.x86_64");
+  });
+
+  it("prefers an explicit path over everything else", () => {
+    expect(resolveBinaryPath({ explicit: "/custom/godot", projectRoot: path.join(tmp, "game") })).toBe("/custom/godot");
+  });
+
+  it("prefers GODOT_PATH over the vendored binary", () => {
+    const got = resolveBinaryPath({ env: { GODOT_PATH: "/env/godot" }, projectRoot: path.join(tmp, "game") });
+    expect(got).toBe("/env/godot");
+  });
+
+  it("falls back to the vendored binary", () => {
+    const got = resolveBinaryPath({ env: {}, projectRoot: path.join(tmp, "game") });
+    expect(got).toContain("Godot_v4.7-stable_mono_linux.x86_64");
+  });
+});
