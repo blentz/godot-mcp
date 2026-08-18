@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { summariseScriptInfo } from "../../src/tools/csharp.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { summariseScriptInfo, getScriptInfo, CSHARP_SCRIPT_INFO_DESCRIPTION } from "../../src/tools/csharp.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
@@ -63,4 +66,155 @@ describe("summariseScriptInfo", () => {
     const r = summariseScriptInfo(R(BUILT), "godot", "res://a.cs");
     for (const f of ["ok", "findings", "timedOut", "durationMs", "command"]) expect(r).toHaveProperty(f);
   });
+});
+
+// Fix round 1, review Finding 1 (Major): a run with zero helper output was being reported as
+// "load() returned null" — a specific cause asserted from a total absence of evidence. The
+// MCP_INFO_PATH marker is the helper's first line, printed to prove _initialize() ran at all;
+// these cases gate the diagnosis on whether it was actually seen.
+describe("summariseScriptInfo — Finding 1: does not fabricate a cause from silence", () => {
+  it("does not claim load() returned null when the helper produced no output at all", () => {
+    const r = summariseScriptInfo(R(""), "godot", "res://x.cs");
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => /returned null/.test(f.message))).toBe(false);
+    expect(r.findings.some((f) => /MCP_INFO_PATH/.test(f.message))).toBe(true);
+  });
+
+  it("does not claim load() returned null when Godot failed before ever reaching the script", () => {
+    const r = summariseScriptInfo(
+      R("ERROR: Failed to open project\n   at: main (main.cpp:1)\n", { exitCode: 1 }),
+      "godot",
+      "res://x.cs"
+    );
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => /returned null/.test(f.message))).toBe(false);
+  });
+
+  it("does not claim load() returned null when the helper started but crashed before printing LOADED", () => {
+    const r = summariseScriptInfo(R("MCP_INFO_PATH: res://x.cs\n"), "godot", "res://x.cs");
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => /returned null/.test(f.message))).toBe(false);
+  });
+
+  it("still reports the genuine load() failure when LOADED: false was actually printed", () => {
+    const r = summariseScriptInfo(
+      R("MCP_INFO_PATH: res://x.cs\nMCP_INFO_LOADED: false\n"),
+      "godot",
+      "res://x.cs"
+    );
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => /returned null/.test(f.message))).toBe(true);
+  });
+});
+
+// Fix round 1, review Finding 4 (Minor): a timeout with complete markers produced ok:false with
+// an EMPTY findings array — nothing explained the failure beyond the timedOut flag. build.ts and
+// test.ts both push an explicit finding on timeout; this summariser did not.
+describe("summariseScriptInfo — Finding 4: a timeout always explains itself", () => {
+  it("pushes an explicit finding when the run timed out even though markers were complete", () => {
+    const r = summariseScriptInfo(R(BUILT, { timedOut: true }), "godot", "res://nodes/FireGridNode.cs");
+    expect(r.ok).toBe(false);
+    expect(r.timedOut).toBe(true);
+    expect(r.findings.length).toBeGreaterThan(0);
+    expect(JSON.stringify(r.findings)).toMatch(/timed out/i);
+  });
+});
+
+// Fix round 1, review Finding 6 (Minor): the empty-base-type guard was C#-only, so a `.gd` (or
+// extensionless) path with an empty base type reported ok:true with no findings — an empty base
+// type means introspection produced nothing useful regardless of language.
+describe("summariseScriptInfo — Finding 6: empty introspection is a failure for any language", () => {
+  it("reports empty introspection as a failure for GDScript too, not just C#", () => {
+    const stream = "MCP_INFO_PATH: res://a.gd\nMCP_INFO_LOADED: true\nMCP_INFO_BASE: \nMCP_INFO_METHODS: 0\nMCP_INFO_DONE: 1\n";
+    const r = summariseScriptInfo(R(stream), "godot", "res://a.gd");
+    expect(r.ok).toBe(false);
+    expect(r.baseType).toBe("");
+    expect(r.findings.length).toBeGreaterThan(0);
+    // Finding 6 explicitly preserves the ruling's `assemblyBuilt: true` for GDScript — only `ok`
+    // changes, since GDScript genuinely has no "unbuilt assembly" concept.
+    expect(r.assemblyBuilt).toBe(true);
+  });
+});
+
+// Fix round 1, review Finding 7 (Minor): the tool description said "exported properties", but
+// get_script_property_list() returns every script property, not only @export-marked ones.
+describe("CSHARP_SCRIPT_INFO_DESCRIPTION — Finding 7: does not overstate what is returned", () => {
+  it("does not claim only exported properties are reported", () => {
+    expect(CSHARP_SCRIPT_INFO_DESCRIPTION).not.toMatch(/exported propert/i);
+  });
+});
+
+/**
+ * Fix round 1, review Finding 2 (Major, controller ruling: delete the short-circuit entirely,
+ * always spawn) and Finding 5 (Minor). Integration-style tests against a fake "godot" binary — a
+ * shell script that answers --version like a real build and, for a real run, echoes controlled
+ * MCP_INFO_* markers — following the same pattern as tests/tools/docs.test.ts and
+ * tests/tools/run.test.ts's fake-binary blocks, so no real Godot install is required.
+ */
+function writeFakeGodot(dir: string, version: string, runBody: string): string {
+  const p = path.join(dir, "fake-godot.sh");
+  fs.writeFileSync(
+    p,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "${version}"
+  exit 0
+fi
+${runBody}
+`
+  );
+  fs.chmodSync(p, 0o755);
+  return p;
+}
+
+describe("getScriptInfo — Finding 2: always spawns, never trusts detectAssembly alone", () => {
+  it("spawns Godot even when detectAssembly's bin/Debug heuristic says the assembly is unbuilt (e.g. a Release build)", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-csharp-fastpath-"));
+    fs.writeFileSync(path.join(root, "project.godot"), "config_version=5\n");
+    fs.writeFileSync(path.join(root, "Game.csproj"), "<Project/>\n");
+    fs.writeFileSync(path.join(root, "Foo.cs"), "public partial class Foo : Node {}\n");
+    // Deliberately NO .godot/mono/temp/bin/Debug directory at all — detectAssembly(root) is false
+    // here even though the fake binary below proves (as a real Release-built project would) that
+    // the assembly is in fact built and the script loads fine. Before the fix, the short-circuit
+    // returned ASSEMBLY_NOT_BUILT here without ever invoking this binary for the real run.
+    const bin = writeFakeGodot(
+      root,
+      "4.7.0.stable.mono.official",
+      [
+        '>&2 echo "MCP_INFO_PATH: res://Foo.cs"',
+        '>&2 echo "MCP_INFO_LOADED: true"',
+        '>&2 echo "MCP_INFO_BASE: RealBase"',
+        '>&2 echo "MCP_INFO_METHODS: 0"',
+        '>&2 echo "MCP_INFO_DONE: 1"',
+        "exit 0",
+      ].join("\n")
+    );
+
+    const report = await getScriptInfo(root, "res://Foo.cs", { binary: bin, timeoutMs: 10_000 });
+
+    expect(report.ok).toBe(true);
+    expect(report.baseType).toBe("RealBase");
+    expect(report.assemblyBuilt).toBe(true);
+
+    fs.rmSync(root, { recursive: true, force: true });
+  }, 15_000);
+
+  it("refuses a .cs script on a non-mono binary with NOT_MONO_BINARY, and never spawns it, even with no .csproj at all", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-csharp-nomono-"));
+    fs.writeFileSync(path.join(root, "project.godot"), "config_version=5\n");
+    fs.writeFileSync(path.join(root, "Foo.cs"), "public partial class Foo : Node {}\n");
+    // No .csproj at all: requireMonoForCsharp's existing hasCsproj-gated check would no-op for
+    // this project, per Finding 5.
+    const bin = writeFakeGodot(
+      root,
+      "4.7.0.stable",
+      '>&2 echo "MCP_INFO_PATH: should never be spawned"\nexit 1'
+    );
+
+    await expect(getScriptInfo(root, "res://Foo.cs", { binary: bin, timeoutMs: 10_000 })).rejects.toMatchObject({
+      code: "NOT_MONO_BINARY",
+    });
+
+    fs.rmSync(root, { recursive: true, force: true });
+  }, 15_000);
 });
