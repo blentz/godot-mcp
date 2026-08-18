@@ -176,7 +176,7 @@ export function reparentNode(blocks: SceneBlock[], nodePath: string, newParentPa
   const insertAt = Math.max(...destinationSubtree) + 1;
 
   const previous = blocks[insertAt - 1];
-  if (previous && previous.trailing.at(-1) !== "") previous.trailing.push("");
+  if (previous) ensureTrailingBlankLine(previous);
   blocks.splice(insertAt, 0, ...subtree);
 
   return newPath;

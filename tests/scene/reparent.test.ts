@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { parseSceneFile, serializeSceneFile } from "../../src/scene/model.js";
 import { reparentNode } from "../../src/scene/edit.js";
 import { buildNodeTree } from "../../src/scene/tree.js";
+import { GodotMcpError } from "../../src/core/errors.js";
 
 const SCENE = `[gd_scene format=3]
 
@@ -23,6 +24,13 @@ target = NodePath("Walls/Brick/Shape")
 
 const paths = (blocks: ReturnType<typeof parseSceneFile>) =>
   buildNodeTree(parseSceneFile(serializeSceneFile(blocks))).map((n) => n.path);
+
+// Same fixture, but the destination ("Props") carries a property, as most real destination
+// nodes do (position/transform). Regression fixture for the blank-line-placement bug.
+const SCENE_WITH_PROPS = SCENE.replace(
+  '[node name="Props" type="Node2D" parent="."]\n\n[node name="Cam"',
+  '[node name="Props" type="Node2D" parent="."]\nposition = Vector2(5, 5)\n\n[node name="Cam"'
+);
 
 describe("reparentNode", () => {
   it("moves a node and its whole subtree", () => {
@@ -77,7 +85,49 @@ describe("reparentNode", () => {
     expect(() => reparentNode(parseSceneFile(scene), "Walls/Brick", "Props")).toThrow(/already has a child/i);
   });
 
-  it("throws for an unknown destination", () => {
-    expect(() => reparentNode(parseSceneFile(SCENE), "Walls/Brick", "Nope")).toThrow();
+  it("throws NODE_NOT_FOUND for an unknown destination", () => {
+    let error: unknown;
+    try {
+      reparentNode(parseSceneFile(SCENE), "Walls/Brick", "Nope");
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(GodotMcpError);
+    expect((error as GodotMcpError).code).toBe("NODE_NOT_FOUND");
+  });
+
+  it("throws NODE_NOT_FOUND for an unknown source node", () => {
+    let error: unknown;
+    try {
+      reparentNode(parseSceneFile(SCENE), "Nope", "Props");
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(GodotMcpError);
+    expect((error as GodotMcpError).code).toBe("NODE_NOT_FOUND");
+  });
+
+  it("leaves a property-bearing destination's properties directly under its heading, with no blank line inserted between them", () => {
+    const blocks = parseSceneFile(SCENE_WITH_PROPS);
+    reparentNode(blocks, "Walls/Brick", "Props");
+    const out = serializeSceneFile(blocks);
+    expect(out).toContain('[node name="Props" type="Node2D" parent="."]\nposition = Vector2(5, 5)\n');
+    expect(out).not.toContain('[node name="Props" type="Node2D" parent="."]\n\nposition');
+  });
+
+  it("still places the separator blank line before the newly inserted subtree's first block", () => {
+    const blocks = parseSceneFile(SCENE_WITH_PROPS);
+    reparentNode(blocks, "Walls/Brick", "Props");
+    const out = serializeSceneFile(blocks);
+    expect(out).toContain(
+      '[node name="Props" type="Node2D" parent="."]\nposition = Vector2(5, 5)\n\n[node name="Brick"'
+    );
+  });
+
+  it("still places the separator blank line before the moved subtree when the destination has no properties (regression)", () => {
+    const blocks = parseSceneFile(SCENE);
+    reparentNode(blocks, "Walls/Brick", "Props");
+    const out = serializeSceneFile(blocks);
+    expect(out).toContain('[node name="Props" type="Node2D" parent="."]\n\n[node name="Brick"');
   });
 });
