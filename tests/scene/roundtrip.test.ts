@@ -8,7 +8,7 @@ const files = fs.readdirSync(DIR);
 
 describe("round-trip corpus", () => {
   it("has a non-trivial corpus", () => {
-    expect(files.length).toBeGreaterThanOrEqual(11);
+    expect(files.length).toBeGreaterThanOrEqual(14);
   });
 
   for (const name of files) {

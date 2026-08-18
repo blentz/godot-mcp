@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3 uid="uid://b7yn4qx2mvk1e"]
+
+[ext_resource type="PackedScene" path="res://actors/GasCan.tscn" id="1_can"]
+
+[node name="Root" type="Node2D"]
+
+[node name="Button" type="Button" parent="."]
+text = "Go"
+
+[node name="Can" parent="." instance=ExtResource("1_can")]
+position = Vector2(10, 20)
+
+[editable path="Can"]
+
+[connection signal="pressed" from="Button" to="." method="_on_pressed"]
+
+[connection signal="body_entered" from="Can" to="Button" method="_on_body" binds= [1, "two"]]
