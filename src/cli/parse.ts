@@ -27,13 +27,17 @@ export interface TestResults {
 const GODOT_SOURCE_TREE = "/root/godot/modules/";
 
 /**
- * Godot writes each diagnostic as a headline line (SCRIPT ERROR / SHADER ERROR / ERROR) that may
- * be followed by an `at:` continuation line carrying its source location. Engine-level `at:`
- * lines point into Godot's own C++ sources (e.g. `main/main.cpp:4535`) rather than the user's
- * project; those are discarded rather than reported as the finding's file.
+ * Godot writes each diagnostic as a headline line (SCRIPT ERROR / SHADER ERROR / ERROR / WARNING)
+ * that may be followed by an `at:` continuation line carrying its source location. Engine-level
+ * `at:` lines point into Godot's own C++ sources (e.g. `main/main.cpp:4535`) rather than the
+ * user's project; those are discarded rather than reported as the finding's file.
+ *
+ * The parameter is named `text`, not `stderr`, deliberately: per capability matrix P16 Godot
+ * splits its diagnostics across BOTH streams, so this function must never be thought of as
+ * stderr-only. Use `parseBothStreams` below rather than calling this once per stream by hand.
  */
-export function parseGodotOutput(stderr: string): Finding[] {
-  const lines = stderr.split("\n");
+export function parseGodotOutput(text: string): Finding[] {
+  const lines = text.split("\n");
   const findings: Finding[] = [];
 
   // A C# unhandled exception looks like:
@@ -81,14 +85,25 @@ export function parseGodotOutput(stderr: string): Finding[] {
     // `ERROR:` above) with no `at:` continuation line at all. Anchored to line start so it never
     // matches a line that merely contains the word "Error" elsewhere.
     const bareErrorMatch = line.match(/^Error: (.*)$/);
+    // Godot's non-fatal diagnostics take the same headline + `at:` shape as its errors — measured
+    // against a real 4.7 binary: `push_warning("…")` emits `WARNING: …` followed by
+    // `   at: push_warning (core/variant/variant_utility.cpp:1033)` on stderr. Left unparsed,
+    // `Finding.severity: "warning"` was unreachable from Godot output entirely.
+    const scriptWarningMatch = line.match(/^SCRIPT WARNING: (.*)$/);
+    const shaderWarningMatch = line.match(/^SHADER WARNING: (.*)$/);
+    const engineWarningMatch = line.match(/^WARNING: (.*)$/);
 
-    if (scriptErrorMatch || shaderErrorMatch || engineErrorMatch || bareErrorMatch) {
-      const source: Finding["source"] = scriptErrorMatch
-        ? "gdscript"
-        : shaderErrorMatch
-          ? "shader"
-          : "godot";
-      const message = (scriptErrorMatch ?? shaderErrorMatch ?? engineErrorMatch ?? bareErrorMatch)![1];
+    const warningMatch = scriptWarningMatch ?? shaderWarningMatch ?? engineWarningMatch;
+
+    if (scriptErrorMatch || shaderErrorMatch || engineErrorMatch || bareErrorMatch || warningMatch) {
+      const source: Finding["source"] =
+        scriptErrorMatch || scriptWarningMatch
+          ? "gdscript"
+          : shaderErrorMatch || shaderWarningMatch
+            ? "shader"
+            : "godot";
+      const severity: Finding["severity"] = warningMatch ? "warning" : "error";
+      const message = (scriptErrorMatch ?? shaderErrorMatch ?? engineErrorMatch ?? bareErrorMatch ?? warningMatch)![1];
 
       let file: string | null = null;
       let atLine: number | null = null;
@@ -112,7 +127,7 @@ export function parseGodotOutput(stderr: string): Finding[] {
       }
 
       findings.push({
-        severity: "error",
+        severity,
         source,
         message,
         file,
@@ -124,6 +139,19 @@ export function parseGodotOutput(stderr: string): Finding[] {
   }
 
   return findings;
+}
+
+/**
+ * The P16 idiom, as a function rather than a convention: Godot splits its diagnostics across BOTH
+ * stdout and stderr (`Error: Can't run project…` on stdout; `ERROR:`/`SCRIPT ERROR:`/`SHADER
+ * ERROR:` on stderr), so every caller that parses engine output must parse both and merge. This
+ * was copy-pasted at five call sites; sharing it means a thirteenth tool cannot forget half of it.
+ *
+ * Order matters to callers that correlate findings positionally, so it is fixed: stdout findings
+ * first, then stderr findings.
+ */
+export function parseBothStreams(result: { stdout: string; stderr: string }): Finding[] {
+  return [...parseGodotOutput(result.stdout), ...parseGodotOutput(result.stderr)];
 }
 
 /**
