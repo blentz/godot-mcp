@@ -72,11 +72,13 @@ describe("mutation helpers", () => {
     expect(getEntry(panel, "layout_mode")).toBe("1");
   });
 
-  it("setEntry appends a key that did not exist", () => {
+  it("setEntry appends a key that did not exist, before the trailing blank line", () => {
     const blocks = parseSceneFile(SAMPLE);
     const panel = blocks.find((b) => getAttr(b, "name") === "Panel")!;
     setEntry(panel, "modulate", "Color(1, 1, 1, 1)");
-    expect(panel.entries.at(-1)).toEqual({ key: "modulate", sep: " = ", value: "Color(1, 1, 1, 1)", after: [] });
+    expect(panel.entries.at(-1)).toEqual({ key: "modulate", sep: " = ", value: "Color(1, 1, 1, 1)", after: [""] });
+    const script = panel.entries.find((e) => e.key === "script")!;
+    expect(script.after).toEqual([]);
   });
 
   it("removeEntry drops the key", () => {
@@ -187,5 +189,51 @@ describe("setEntry separator inference", () => {
     setEntry(app, "config_version", "6", " = ");
     expect(app.entries.find((e) => e.key === "config_version")?.sep).toBe("=");
     expect(getEntry(app, "config_version")).toBe("6");
+  });
+});
+
+describe("setEntry append layout preservation", () => {
+  it("appends the new entry before the block's trailing blank line", () => {
+    const text = '[node name="A" type="Node"]\nz_index = 1\n\n[node name="B" type="Node"]\n';
+    const blocks = parseSceneFile(text);
+    const a = blocks.find((b) => getAttr(b, "name") === "A")!;
+    setEntry(a, "modulate", "Color(1,0,0,1)");
+    expect(serializeSceneFile(blocks)).toBe(
+      '[node name="A" type="Node"]\nz_index = 1\nmodulate = Color(1,0,0,1)\n\n[node name="B" type="Node"]\n'
+    );
+  });
+
+  it("appends before the trailing blank line when it lives in block.trailing (no entries yet)", () => {
+    const text = "[application]\n\n[display]\n";
+    const blocks = parseSceneFile(text);
+    const app = blocks.find((b) => b.type === "application")!;
+    setEntry(app, "config/name", '"Pyro3"', "=");
+    expect(serializeSceneFile(blocks)).toBe('[application]\nconfig/name="Pyro3"\n\n[display]\n');
+  });
+
+  it("does not move a trailing comment line — it stays attached to the entry above it", () => {
+    const text = '[node name="A" type="Node"]\nkey = 1\n; note\n';
+    const blocks = parseSceneFile(text);
+    const a = blocks[0];
+    setEntry(a, "extra", "2");
+    expect(serializeSceneFile(blocks)).toBe('[node name="A" type="Node"]\nkey = 1\n; note\nextra = 2\n');
+  });
+
+  it("moves multiple trailing blank lines, preserving their original order", () => {
+    const text = '[node name="A" type="Node"]\nkey = 1\n\n\n[node name="B" type="Node"]\n';
+    const blocks = parseSceneFile(text);
+    const a = blocks.find((b) => getAttr(b, "name") === "A")!;
+    setEntry(a, "extra", "2");
+    expect(serializeSceneFile(blocks)).toBe(
+      '[node name="A" type="Node"]\nkey = 1\nextra = 2\n\n\n[node name="B" type="Node"]\n'
+    );
+  });
+
+  it("updating an existing entry does not move any trailing lines", () => {
+    const text = '[node name="A" type="Node"]\nkey = 1\n\n[node name="B" type="Node"]\n';
+    const blocks = parseSceneFile(text);
+    const a = blocks.find((b) => getAttr(b, "name") === "A")!;
+    setEntry(a, "key", "2");
+    expect(serializeSceneFile(blocks)).toBe('[node name="A" type="Node"]\nkey = 2\n\n[node name="B" type="Node"]\n');
   });
 });

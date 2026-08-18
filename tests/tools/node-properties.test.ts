@@ -67,4 +67,33 @@ describe("setNodeProperty", () => {
     expect(result.diff).toContain("+energy = 9");
     expect(fs.readFileSync(path.join(root, "S.tscn"), "utf8")).toBe(SCENE);
   });
+
+  it("keeps a blank line before the next [node] heading when adding a property (regression)", async () => {
+    const SCENE2 = `[gd_scene format=3]
+
+[node name="Root" type="Node2D"]
+z_index = 1
+
+[node name="Kid" type="Node2D" parent="."]
+z_index = 2
+`;
+    const r = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-prop-layout-"));
+    try {
+      fs.writeFileSync(path.join(r, "project.godot"), "config_version=5\n");
+      fs.writeFileSync(path.join(r, "S.tscn"), SCENE2);
+      await setNodeProperty(r, "res://S.tscn", ".", "modulate", "Color(1,0,0,1)", false);
+      const text = fs.readFileSync(path.join(r, "S.tscn"), "utf8");
+      expect(text).toBe(`[gd_scene format=3]
+
+[node name="Root" type="Node2D"]
+z_index = 1
+modulate = Color(1,0,0,1)
+
+[node name="Kid" type="Node2D" parent="."]
+z_index = 2
+`);
+    } finally {
+      fs.rmSync(r, { recursive: true, force: true });
+    }
+  });
 });

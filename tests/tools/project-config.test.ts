@@ -88,6 +88,30 @@ describe("setProjectSetting", () => {
     expect(result.written).toBe(false);
     expect(fs.readFileSync(path.join(root, "project.godot"), "utf8")).toBe(PROJECT);
   });
+
+  it("keeps a blank line before the next [section] heading when adding a setting (regression)", async () => {
+    const PROJECT2 = `[application]
+
+config/name="Pyro3"
+
+[display]
+`;
+    const r = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cfg-layout-"));
+    try {
+      fs.writeFileSync(path.join(r, "project.godot"), PROJECT2);
+      await setProjectSetting(r, "application/config/version", '"1.0"', false);
+      const text = fs.readFileSync(path.join(r, "project.godot"), "utf8");
+      expect(text).toBe(`[application]
+
+config/name="Pyro3"
+config/version="1.0"
+
+[display]
+`);
+    } finally {
+      fs.rmSync(r, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("autoloads", () => {

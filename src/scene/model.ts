@@ -203,7 +203,22 @@ export function setEntry(block: SceneBlock, key: string, value: string, sep?: st
     return;
   }
   const chosenSep = sep ?? block.entries[0]?.sep ?? " = ";
-  block.entries.push({ key, sep: chosenSep, value, after: [] });
+
+  // The block's current tail (blockTail) may end with whitespace-only lines that separate
+  // this block from the next one in the file. If we simply pushed the new entry, it would
+  // land after that separator instead of before it, eroding the file's layout on every
+  // append. Pull any trailing whitespace-only lines off the tail first, append the new
+  // entry, then move those lines onto the new entry's `after` so they stay at the very end
+  // of the block. Comment lines are left in place — they plausibly describe the entry they
+  // currently follow, so relocating them would be wrong.
+  const tail = blockTail(block);
+  const movedTrailer: string[] = [];
+  while (tail.length > 0 && /^\s*$/.test(tail[tail.length - 1])) {
+    movedTrailer.unshift(tail.pop()!);
+  }
+
+  const newEntry: SceneEntry = { key, sep: chosenSep, value, after: movedTrailer };
+  block.entries.push(newEntry);
 }
 
 export function removeEntry(block: SceneBlock, key: string): void {
