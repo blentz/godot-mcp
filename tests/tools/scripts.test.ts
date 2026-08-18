@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readScriptText, writeScriptText } from "../../src/tools/scripts.js";
+import { requireProjectRoot } from "../../src/tools/shared.js";
 import { GodotMcpError } from "../../src/core/errors.js";
 
 let root: string;
@@ -20,8 +21,54 @@ describe("readScriptText", () => {
   it("reads a script", async () => {
     expect(await readScriptText(root, "res://nodes/Player.cs")).toBe("using Godot;\n");
   });
-  it("raises for a missing script", async () => {
-    await expect(readScriptText(root, "res://nodes/Nope.cs")).rejects.toThrow(GodotMcpError);
+  it("raises FILE_NOT_FOUND for a missing script", async () => {
+    const err = await readScriptText(root, "res://nodes/Nope.cs").catch((e) => e);
+    expect(err).toBeInstanceOf(GodotMcpError);
+    expect(err).toMatchObject({ code: "FILE_NOT_FOUND" });
+  });
+
+  it("refuses to read through an in-project symlink pointing outside the project", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-outside-"));
+    try {
+      const secret = path.join(outside, "secret.gd");
+      fs.writeFileSync(secret, "SECRET\n");
+      fs.symlinkSync(secret, path.join(root, "nodes", "Leak.gd"));
+
+      const err = await readScriptText(root, "res://nodes/Leak.gd").catch((e) => e);
+      expect(err).toBeInstanceOf(GodotMcpError);
+      expect(err).toMatchObject({ code: "PATH_OUTSIDE_PROJECT" });
+      expect(String(err.message)).not.toContain("SECRET");
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("requireProjectRoot", () => {
+  it("refuses an explicit project that is not a Godot project", () => {
+    const notAProject = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-notproj-"));
+    try {
+      const err = (() => {
+        try {
+          requireProjectRoot(notAProject);
+          return null;
+        } catch (e) {
+          return e;
+        }
+      })();
+      expect(err).toBeInstanceOf(GodotMcpError);
+      expect(err).toMatchObject({ code: "PROJECT_NOT_FOUND" });
+    } finally {
+      fs.rmSync(notAProject, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses "/" as a project, so read_script cannot be aimed at /etc/passwd', () => {
+    expect(() => requireProjectRoot("/")).toThrow(GodotMcpError);
+  });
+
+  it("accepts a directory that does contain project.godot", () => {
+    expect(requireProjectRoot(root)).toBe(path.resolve(root));
   });
 });
 

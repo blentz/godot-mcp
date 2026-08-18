@@ -1,28 +1,31 @@
-import fs from "node:fs";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
-import { resolveInProject } from "../core/paths.js";
 import { setEntry, quote } from "../scene/model.js";
 import { buildNodeTree, findNode, joinNodePath } from "../scene/tree.js";
 import { ensureExtResource } from "../scene/resources.js";
 import { makeNodeBlock, insertNodeBlock } from "../scene/edit.js";
-import { readSceneFile, writeSceneFile, type WriteResult } from "../scene/io.js";
+import {
+  existsInProject, readSceneFile, readTextFile, writeSceneFile, type WriteResult,
+} from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
-/** Godot writes "Player.cs.uid" beside "Player.cs". Reuse it; never invent one. */
-export function readSidecarUid(projectRoot: string, resPath: string): string | null {
+/**
+ * Godot writes "Player.cs.uid" beside "Player.cs". Reuse it; never invent one.
+ * Reads through the jail so a sidecar symlinked out of the project is refused, not followed.
+ */
+export async function readSidecarUid(projectRoot: string, resPath: string): Promise<string | null> {
   try {
-    const text = fs.readFileSync(resolveInProject(projectRoot, `${resPath}.uid`), "utf8").trim();
+    const text = (await readTextFile(projectRoot, `${resPath}.uid`)).trim();
     return text.startsWith("uid://") ? text : null;
   } catch {
     return null;
   }
 }
 
-function requireFile(projectRoot: string, resPath: string, what: string): void {
-  if (!fs.existsSync(resolveInProject(projectRoot, resPath))) {
-    throw new GodotMcpError("PROJECT_NOT_FOUND", `${what} not found: ${resPath}.`);
+async function requireFile(projectRoot: string, resPath: string, what: string): Promise<void> {
+  if (!(await existsInProject(projectRoot, resPath))) {
+    throw new GodotMcpError("FILE_NOT_FOUND", `${what} not found: ${resPath}.`);
   }
 }
 
@@ -33,7 +36,7 @@ export async function attachScript(
   script: string,
   dryRun: boolean
 ): Promise<WriteResult> {
-  requireFile(projectRoot, script, "Script");
+  await requireFile(projectRoot, script, "Script");
 
   const blocks = await readSceneFile(projectRoot, scene);
   const target = findNode(buildNodeTree(blocks), node);
@@ -42,7 +45,7 @@ export async function attachScript(
   const id = ensureExtResource(blocks, {
     type: "Script",
     path: script,
-    uid: readSidecarUid(projectRoot, script),
+    uid: await readSidecarUid(projectRoot, script),
   });
   setEntry(blocks[target.blockIndex], "script", `ExtResource(${quote(id)})`);
 
@@ -57,7 +60,7 @@ export async function instanceScene(
   parent: string,
   dryRun: boolean
 ): Promise<WriteResult & { node: string }> {
-  requireFile(projectRoot, instance, "Scene to instance");
+  await requireFile(projectRoot, instance, "Scene to instance");
 
   const blocks = await readSceneFile(projectRoot, scene);
   const tree = buildNodeTree(blocks);
@@ -66,13 +69,15 @@ export async function instanceScene(
   }
   const newPath = joinNodePath(parent, name);
   if (findNode(tree, newPath)) {
-    throw new GodotMcpError("NODE_NOT_FOUND", `A node already exists at "${newPath}" in ${scene}.`);
+    // ALREADY_EXISTS, not NODE_NOT_FOUND: the node is present, and reporting it as missing
+    // would tell an agent to create it — the exact opposite of the correct action.
+    throw new GodotMcpError("ALREADY_EXISTS", `A node already exists at "${newPath}" in ${scene}.`);
   }
 
   const id = ensureExtResource(blocks, {
     type: "PackedScene",
     path: instance,
-    uid: readSidecarUid(projectRoot, instance),
+    uid: await readSidecarUid(projectRoot, instance),
   });
 
   const block = makeNodeBlock({ name, parent });
@@ -90,7 +95,7 @@ export async function loadSprite(
   texture: string,
   dryRun: boolean
 ): Promise<WriteResult> {
-  requireFile(projectRoot, texture, "Texture");
+  await requireFile(projectRoot, texture, "Texture");
 
   const blocks = await readSceneFile(projectRoot, scene);
   const target = findNode(buildNodeTree(blocks), node);
@@ -99,7 +104,7 @@ export async function loadSprite(
   const id = ensureExtResource(blocks, {
     type: "Texture2D",
     path: texture,
-    uid: readSidecarUid(projectRoot, texture),
+    uid: await readSidecarUid(projectRoot, texture),
   });
   setEntry(blocks[target.blockIndex], "texture", `ExtResource(${quote(id)})`);
 

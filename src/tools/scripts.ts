@@ -1,20 +1,15 @@
-import fs from "node:fs/promises";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
-import { resolveInProject } from "../core/paths.js";
-import { writeTextFile, type WriteResult } from "../scene/io.js";
+import { readTextFile, writeTextFile, type WriteResult } from "../scene/io.js";
 import { classNameForPath, languageForPath, renderTemplate } from "../scripts/templates.js";
 import { readSceneSummary } from "./scene-read.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
 export async function readScriptText(projectRoot: string, script: string): Promise<string> {
-  const abs = resolveInProject(projectRoot, script);
-  try {
-    return await fs.readFile(abs, "utf8");
-  } catch {
-    throw new GodotMcpError("PROJECT_NOT_FOUND", `No such script: ${script} (looked at ${abs}).`);
-  }
+  // readTextFile, not fs.readFile: the string-level jail cannot see symlinks, so reading
+  // directly would return the contents of an in-project link pointing outside the project.
+  return readTextFile(projectRoot, script);
 }
 
 export async function writeScriptText(
@@ -46,16 +41,26 @@ export function registerScriptTools(server: McpServer): void {
 
         if (!target) {
           if (!scene || !node) {
+            // FILE_NOT_FOUND, not NODE_NOT_FOUND: this tool's job is to locate a script FILE,
+            // and with neither `script` nor `scene`+`node` supplied no file was identified.
+            // Nothing here is a claim about a node, so NODE_NOT_FOUND would misdirect the
+            // caller into creating one.
             throw new GodotMcpError(
-              "NODE_NOT_FOUND",
-              "Supply `script`, or both `scene` and `node` to locate the attached script."
+              "FILE_NOT_FOUND",
+              "No script identified. Supply `script`, or both `scene` and `node` to locate the attached script."
             );
           }
           const summary = await readSceneSummary(root, scene);
           const found = summary.nodes.find((n) => n.path === node);
           if (!found) throw new GodotMcpError("NODE_NOT_FOUND", `No node at "${node}" in ${scene}.`);
           if (!found.script) {
-            throw new GodotMcpError("NODE_NOT_FOUND", `Node "${node}" in ${scene} has no script attached.`);
+            // The node WAS found, so NODE_NOT_FOUND is not honest here: it would tell an agent
+            // to create the node, when the node is fine and only the script is absent. The
+            // missing thing is a script file.
+            throw new GodotMcpError(
+              "FILE_NOT_FOUND",
+              `Node "${node}" in ${scene} exists but has no script attached.`
+            );
           }
           target = found.script;
         }

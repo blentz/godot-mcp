@@ -1,13 +1,10 @@
-import fs from "node:fs";
-import fsp from "node:fs/promises";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
-import { resolveInProject } from "../core/paths.js";
 import {
   parseSceneFile, serializeSceneFile, getAttr, setEntry, ensureTrailingBlankLine, quote, type SceneBlock,
 } from "../scene/model.js";
-import { writeTextFile, type WriteResult } from "../scene/io.js";
+import { existsInProject, readTextFile, writeTextFile, type WriteResult } from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
 export async function createResource(
@@ -17,9 +14,9 @@ export async function createResource(
   properties: Record<string, string>,
   dryRun: boolean
 ): Promise<WriteResult> {
-  if (fs.existsSync(resolveInProject(projectRoot, resPath))) {
+  if (await existsInProject(projectRoot, resPath)) {
     throw new GodotMcpError(
-      "PATH_OUTSIDE_PROJECT",
+      "ALREADY_EXISTS",
       `${resPath} already exists. Refusing to overwrite it.`
     );
   }
@@ -44,20 +41,21 @@ export async function readUid(
   projectRoot: string,
   resPath: string
 ): Promise<{ path: string; uid: string | null; source: "sidecar" | "header" | "none" }> {
-  const abs = resolveInProject(projectRoot, resPath);
-  if (!fs.existsSync(abs)) {
-    throw new GodotMcpError("PROJECT_NOT_FOUND", `No such file: ${resPath} (looked at ${abs}).`);
+  // existsInProject / readTextFile, not fs: they resolve symlinks, so a link inside the
+  // project that points outside it is refused rather than read.
+  if (!(await existsInProject(projectRoot, resPath))) {
+    throw new GodotMcpError("FILE_NOT_FOUND", `No such file: ${resPath}.`);
   }
 
   try {
-    const sidecar = (await fsp.readFile(`${abs}.uid`, "utf8")).trim();
+    const sidecar = (await readTextFile(projectRoot, `${resPath}.uid`)).trim();
     if (sidecar.startsWith("uid://")) return { path: resPath, uid: sidecar, source: "sidecar" };
   } catch {
     // No sidecar; fall through to the header.
   }
 
   if (/\.(tscn|tres)$/i.test(resPath)) {
-    const blocks = parseSceneFile(await fsp.readFile(abs, "utf8"));
+    const blocks = parseSceneFile(await readTextFile(projectRoot, resPath));
     const header = blocks.find((b) => b.type === "gd_scene" || b.type === "gd_resource");
     const uid = header ? getAttr(header, "uid") : null;
     if (uid) return { path: resPath, uid, source: "header" };

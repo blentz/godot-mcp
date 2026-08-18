@@ -82,7 +82,15 @@ describe("reparentNode", () => {
       '[node name="Props" type="Node2D" parent="."]',
       '[node name="Props" type="Node2D" parent="."]\n\n[node name="Brick" type="Node2D" parent="Props"]'
     );
-    expect(() => reparentNode(parseSceneFile(scene), "Walls/Brick", "Props")).toThrow(/already has a child/i);
+    let error: unknown;
+    try {
+      reparentNode(parseSceneFile(scene), "Walls/Brick", "Props");
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(GodotMcpError);
+    expect((error as GodotMcpError).code).toBe("ALREADY_EXISTS");
+    expect((error as GodotMcpError).message).toMatch(/already has a child/i);
   });
 
   it("throws NODE_NOT_FOUND for an unknown destination", () => {

@@ -1,23 +1,26 @@
-import fs from "node:fs/promises";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
-import { resolveInProject } from "../core/paths.js";
 import {
   parseSceneFile, serializeSceneFile, setEntry, removeEntry, ensureTrailingBlankLine, quote, unquote,
   type SceneBlock,
 } from "../scene/model.js";
-import { writeTextFile, type WriteResult } from "../scene/io.js";
+import { readTextFile, writeTextFile, type WriteResult } from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
 const FILE = "res://project.godot";
 
 async function readProjectBlocks(projectRoot: string): Promise<SceneBlock[]> {
-  const abs = resolveInProject(projectRoot, FILE);
+  // readTextFile applies the symlink-resolving jail; reading with fs directly would follow an
+  // in-project link pointing outside. A PATH_OUTSIDE_PROJECT from it must NOT be swallowed —
+  // only a genuinely absent file means "this is not a Godot project".
   try {
-    return parseSceneFile(await fs.readFile(abs, "utf8"));
-  } catch {
-    throw new GodotMcpError("PROJECT_NOT_FOUND", `No project.godot at ${abs}.`);
+    return parseSceneFile(await readTextFile(projectRoot, FILE));
+  } catch (e) {
+    if (e instanceof GodotMcpError && e.code === "FILE_NOT_FOUND") {
+      throw new GodotMcpError("PROJECT_NOT_FOUND", `No project.godot under ${projectRoot}.`);
+    }
+    throw e;
   }
 }
 

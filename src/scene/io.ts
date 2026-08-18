@@ -75,16 +75,40 @@ async function readOrEmpty(abs: string): Promise<string> {
   }
 }
 
-export async function readSceneFile(projectRoot: string, resPath: string): Promise<SceneBlock[]> {
+/**
+ * Read a file inside the project, applying the same jail as the write path: the string-level
+ * check, then symlink resolution. Reads must go through here rather than calling fs directly —
+ * `resolveInProject` alone cannot see symlinks, so an in-project link pointing outside would be
+ * followed and its contents handed back to the caller.
+ */
+export async function readTextFile(projectRoot: string, resPath: string): Promise<string> {
   const abs = resolveInProject(projectRoot, resPath);
   await assertRealPathInside(projectRoot, abs, resPath);
-  let text: string;
   try {
-    text = await fs.readFile(abs, "utf8");
+    return await fs.readFile(abs, "utf8");
   } catch {
-    throw new GodotMcpError("PROJECT_NOT_FOUND", `No such file: ${resPath} (looked at ${abs}).`);
+    throw new GodotMcpError("FILE_NOT_FOUND", `No such file: ${resPath} (looked at ${abs}).`);
   }
-  return parseSceneFile(text);
+}
+
+/**
+ * Whether a path inside the project exists, under the same jail as `readTextFile`. A path that
+ * escapes the project — including through a symlink — raises PATH_OUTSIDE_PROJECT rather than
+ * reporting false, so callers cannot be tricked into treating an escape as "nothing there".
+ */
+export async function existsInProject(projectRoot: string, resPath: string): Promise<boolean> {
+  const abs = resolveInProject(projectRoot, resPath);
+  await assertRealPathInside(projectRoot, abs, resPath);
+  try {
+    await fs.stat(abs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function readSceneFile(projectRoot: string, resPath: string): Promise<SceneBlock[]> {
+  return parseSceneFile(await readTextFile(projectRoot, resPath));
 }
 
 export async function writeTextFile(

@@ -1,11 +1,11 @@
-import fs from "node:fs";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
-import { resolveInProject } from "../core/paths.js";
 import { serializeSceneFile, type SceneBlock } from "../scene/model.js";
 import { makeNodeBlock } from "../scene/edit.js";
-import { readSceneFile, writeSceneFile, writeTextFile, type WriteResult } from "../scene/io.js";
+import {
+  existsInProject, readSceneFile, writeSceneFile, writeTextFile, type WriteResult,
+} from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
 export function newSceneBlocks(rootName: string, rootType: string): SceneBlock[] {
@@ -22,10 +22,12 @@ export function newSceneBlocks(rootName: string, rootType: string): SceneBlock[]
   return [header, rootNode];
 }
 
-function refuseIfExists(projectRoot: string, resPath: string): void {
-  if (fs.existsSync(resolveInProject(projectRoot, resPath))) {
+async function refuseIfExists(projectRoot: string, resPath: string): Promise<void> {
+  // ALREADY_EXISTS, not PATH_OUTSIDE_PROJECT: this is a benign "the target is occupied",
+  // not a security refusal, and reporting it as one misreads the situation entirely.
+  if (await existsInProject(projectRoot, resPath)) {
     throw new GodotMcpError(
-      "PATH_OUTSIDE_PROJECT",
+      "ALREADY_EXISTS",
       `${resPath} already exists. Refusing to overwrite it; delete it first or choose another path.`
     );
   }
@@ -38,7 +40,7 @@ export async function createScene(
   rootType: string,
   dryRun: boolean
 ): Promise<WriteResult> {
-  refuseIfExists(projectRoot, scene);
+  await refuseIfExists(projectRoot, scene);
   return writeTextFile(projectRoot, scene, serializeSceneFile(newSceneBlocks(rootName, rootType)), dryRun);
 }
 
@@ -48,7 +50,7 @@ export async function saveSceneAs(
   target: string,
   dryRun: boolean
 ): Promise<WriteResult> {
-  refuseIfExists(projectRoot, target);
+  await refuseIfExists(projectRoot, target);
   const blocks = await readSceneFile(projectRoot, scene);
   return writeSceneFile(projectRoot, target, blocks, dryRun);
 }

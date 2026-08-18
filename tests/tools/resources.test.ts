@@ -33,9 +33,11 @@ describe("createResource", () => {
     );
   });
 
-  it("refuses to overwrite", async () => {
+  it("refuses to overwrite with ALREADY_EXISTS, not a security code", async () => {
     await createResource(root, "res://A.tres", "Resource", {}, false);
-    await expect(createResource(root, "res://A.tres", "Resource", {}, false)).rejects.toThrow(GodotMcpError);
+    const err = await createResource(root, "res://A.tres", "Resource", {}, false).catch((e) => e);
+    expect(err).toBeInstanceOf(GodotMcpError);
+    expect(err).toMatchObject({ code: "ALREADY_EXISTS" });
   });
 
   it("honours dry_run", async () => {
@@ -64,7 +66,24 @@ describe("readUid", () => {
     });
   });
 
-  it("raises for a file that does not exist", async () => {
-    await expect(readUid(root, "res://Nope.gd")).rejects.toThrow(GodotMcpError);
+  it("raises FILE_NOT_FOUND for a file that does not exist", async () => {
+    const err = await readUid(root, "res://Nope.gd").catch((e) => e);
+    expect(err).toBeInstanceOf(GodotMcpError);
+    expect(err).toMatchObject({ code: "FILE_NOT_FOUND" });
+  });
+
+  it("refuses to read through an in-project symlink pointing outside the project", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-outside-"));
+    try {
+      const secret = path.join(outside, "Secret.tscn");
+      fs.writeFileSync(secret, '[gd_scene format=3 uid="uid://leaked"]\n');
+      fs.symlinkSync(secret, path.join(root, "Leak.tscn"));
+
+      const err = await readUid(root, "res://Leak.tscn").catch((e) => e);
+      expect(err).toBeInstanceOf(GodotMcpError);
+      expect(err).toMatchObject({ code: "PATH_OUTSIDE_PROJECT" });
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

@@ -39,7 +39,9 @@ describe("createScene", () => {
 
   it("refuses to clobber an existing scene", async () => {
     await createScene(root, "res://A.tscn", "A", "Node2D", false);
-    await expect(createScene(root, "res://A.tscn", "A", "Node2D", false)).rejects.toThrow(GodotMcpError);
+    const err = await createScene(root, "res://A.tscn", "A", "Node2D", false).catch((e) => e);
+    expect(err).toBeInstanceOf(GodotMcpError);
+    expect(err).toMatchObject({ code: "ALREADY_EXISTS" });
   });
 
   it("writes nothing under dry_run", async () => {
@@ -62,6 +64,8 @@ describe("saveSceneAs", () => {
   it("refuses to overwrite the target", async () => {
     await createScene(root, "res://A.tscn", "A", "Node2D", false);
     await createScene(root, "res://B.tscn", "B", "Node2D", false);
-    await expect(saveSceneAs(root, "res://A.tscn", "res://B.tscn", false)).rejects.toThrow(GodotMcpError);
+    const err = await saveSceneAs(root, "res://A.tscn", "res://B.tscn", false).catch((e) => e);
+    expect(err).toBeInstanceOf(GodotMcpError);
+    expect(err).toMatchObject({ code: "ALREADY_EXISTS" });
   });
 });

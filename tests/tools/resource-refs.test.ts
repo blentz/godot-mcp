@@ -59,7 +59,7 @@ describe("attachScript", () => {
     const before = sceneOnDisk();
     const err = await attachScript(root, scenePath, "Sprite", "res://Nope.cs", false).catch((e) => e);
     expect(err).toBeInstanceOf(GodotMcpError);
-    expect(err).toMatchObject({ code: "PROJECT_NOT_FOUND" });
+    expect(err).toMatchObject({ code: "FILE_NOT_FOUND" });
     expect(sceneOnDisk()).toBe(before);
   });
 
@@ -105,7 +105,7 @@ describe("instanceScene", () => {
     const before = sceneOnDisk();
     const err = await instanceScene(root, scenePath, "res://Nope.tscn", "Can", ".", false).catch((e) => e);
     expect(err).toBeInstanceOf(GodotMcpError);
-    expect(err).toMatchObject({ code: "PROJECT_NOT_FOUND" });
+    expect(err).toMatchObject({ code: "FILE_NOT_FOUND" });
     expect(sceneOnDisk()).toBe(before);
   });
 
@@ -140,7 +140,7 @@ describe("loadSprite", () => {
     const before = sceneOnDisk();
     const err = await loadSprite(root, scenePath, "Sprite", "res://nope.png", false).catch((e) => e);
     expect(err).toBeInstanceOf(GodotMcpError);
-    expect(err).toMatchObject({ code: "PROJECT_NOT_FOUND" });
+    expect(err).toMatchObject({ code: "FILE_NOT_FOUND" });
     expect(sceneOnDisk()).toBe(before);
   });
 

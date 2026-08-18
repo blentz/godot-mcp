@@ -117,7 +117,9 @@ export function renameNode(blocks: SceneBlock[], nodePath: string, newName: stri
       (n) => n.name === newName && n.path !== target.path
     );
     if (clash) {
-      throw new GodotMcpError("NODE_NOT_FOUND", `"${parent}" already has a child named "${newName}".`);
+      // ALREADY_EXISTS, not NODE_NOT_FOUND: a DIFFERENT node holds the name. Reporting the
+      // node as missing would tell an agent to create it, the opposite of what is needed.
+      throw new GodotMcpError("ALREADY_EXISTS", `"${parent}" already has a child named "${newName}".`);
     }
     rewriteNodeReferences(blocks, nodePath, newPath);
   }
@@ -147,7 +149,7 @@ export function reparentNode(blocks: SceneBlock[], nodePath: string, newParentPa
 
   if (childrenOf(tree, newParentPath).some((n) => n.name === target.name)) {
     throw new GodotMcpError(
-      "NODE_NOT_FOUND",
+      "ALREADY_EXISTS",
       `"${newParentPath}" already has a child named "${target.name}".`
     );
   }

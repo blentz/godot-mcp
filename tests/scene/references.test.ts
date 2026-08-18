@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { parseSceneFile, serializeSceneFile } from "../../src/scene/model.js";
 import { rewriteNodeReferences, renameNode } from "../../src/scene/edit.js";
 import { buildNodeTree } from "../../src/scene/tree.js";
+import { GodotMcpError } from "../../src/core/errors.js";
 
 const SCENE = `[gd_scene format=3]
 
@@ -126,11 +127,31 @@ describe("renameNode", () => {
     expect(serializeSceneFile(blocks)).toContain('[node name="Level" type="Node2D"]');
   });
 
-  it("throws when the node does not exist", () => {
-    expect(() => renameNode(parseSceneFile(SCENE), "Nope", "X")).toThrow();
+  it("throws NODE_NOT_FOUND when the node does not exist", () => {
+    const error = (() => {
+      try {
+        renameNode(parseSceneFile(SCENE), "Nope", "X");
+        return null;
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(error).toBeInstanceOf(GodotMcpError);
+    expect((error as GodotMcpError).code).toBe("NODE_NOT_FOUND");
   });
 
-  it("throws when a sibling already has the new name", () => {
-    expect(() => renameNode(parseSceneFile(SCENE), "Walls", "Cam")).toThrow();
+  it("throws ALREADY_EXISTS when a sibling already has the new name", () => {
+    const error = (() => {
+      try {
+        renameNode(parseSceneFile(SCENE), "Walls", "Cam");
+        return null;
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(error).toBeInstanceOf(GodotMcpError);
+    // Not NODE_NOT_FOUND: a different node holds the name, so "missing" would tell an agent
+    // to create it — the opposite of the correct action.
+    expect((error as GodotMcpError).code).toBe("ALREADY_EXISTS");
   });
 });
