@@ -6,13 +6,10 @@ import { parseBothStreams, type Finding } from "../cli/parse.js";
 import { requireGodot, godotArgs } from "../cli/godot.js";
 import { GodotMcpError } from "../core/errors.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
+import { baseReport, type ToolReport } from "./report.js";
 
-export interface RunReport {
-  ok: boolean;
-  findings: Finding[];
+export interface RunReport extends ToolReport {
   exitCode: number | null;
-  timedOut: boolean;
-  durationMs: number;
 }
 
 /**
@@ -28,16 +25,16 @@ export interface RunReport {
  * Parsing only one stream reports a project that never started as a clean run, so both streams are
  * parsed and their findings merged.
  */
-export function summariseRun(result: RunResult): RunReport {
+export function summariseRun(result: RunResult, command: string): RunReport {
   if (result.timedOut) {
-    return { ok: false, findings: [], exitCode: result.exitCode, timedOut: true, durationMs: result.durationMs };
+    return { ...baseReport(result, command, [], false), exitCode: result.exitCode };
   }
 
   const findings = parseBothStreams(result);
   const hasErrors = findings.some((f) => f.severity === "error");
   const ok = !hasErrors && result.exitCode === 0;
 
-  return { ok, findings, exitCode: result.exitCode, timedOut: false, durationMs: result.durationMs };
+  return { ...baseReport(result, command, findings, ok), exitCode: result.exitCode };
 }
 
 export interface RunProjectOptions {
@@ -58,17 +55,34 @@ export type RunProjectOutcome =
   | { mode: "completed"; report: RunReport }
   | { mode: "background"; pid: number | null };
 
+/**
+ * Stopping something already stopped is a successful no-op, not a failure — `ok` is unconditionally
+ * true; `stopped` is what tells the caller whether there was actually anything to stop. Not a
+ * `ToolReport`: there is no subprocess run here to attach findings, a duration, or a command line
+ * to — this is a synchronous kill of something started by an earlier `run_project` call.
+ */
 export interface StopResult {
+  ok: boolean;
   stopped: boolean;
   pid: number | null;
   message: string;
 }
 
+/**
+ * Deliberately NOT a `ToolReport`, and not merely by the same oversight that produced the drift
+ * `report.ts` fixes elsewhere:
+ *
+ * - `ok` is `boolean | null` rather than the plain `boolean` every ToolReport carries. `null` means
+ *   a background run is still in progress and no verdict is final yet; collapsing that into `false`
+ *   would assert "this failed" where the true state is "this hasn't finished". Errors seen so far
+ *   are still surfaced via `findings` while running.
+ * - There is no `command` field. `get_debug_output` reports on a process `run_project` started in a
+ *   SEPARATE earlier call, not one this call itself issued — there is no single command line to
+ *   attribute a polled snapshot to.
+ */
 export interface DebugOutput {
   running: boolean;
   pid: number | null;
-  /** null when nothing has run yet, or a background run is still in progress and no verdict is
-   * final yet. Errors seen so far are still surfaced via `findings` while running. */
   ok: boolean | null;
   findings: Finding[];
   stdout: string;
@@ -78,6 +92,18 @@ export interface DebugOutput {
   exitCode: number | null;
   /** Signal that ended the run (e.g. "SIGKILL" after stop_project), or null. */
   signal: string | null;
+  /** True when the run this snapshot reports on was itself ended by hitting its timeout, where
+   * that is knowable: taken straight from the RunResult for a finished `frames`-bounded foreground
+   * run; always false for a background run, which (per `RunProjectOptions.timeoutMs`) has no
+   * completion to time out on and is ended by `stop_project` instead; false when nothing has run
+   * yet. */
+  timedOut: boolean;
+  /** Milliseconds the underlying run took, where that is knowable: the real duration for a
+   * finished `frames`-bounded foreground run: 0 when nothing has run yet, or while a background
+   * run is still in progress or has exited without a tracked start time to measure from —
+   * `get_debug_output` polls a snapshot of something started earlier, it is not itself the thing
+   * being timed. */
+  durationMs: number;
   /** True when `stdout`/`stderr` above are a TAIL of the real output rather than all of it.
    * `findings` are always parsed from the complete output, never from the truncated view. */
   truncated: boolean;
@@ -145,11 +171,12 @@ export async function runProject(projectRoot: string, opts: RunProjectOptions = 
   const extra: string[] = [];
   if (opts.frames !== undefined) extra.push("--quit-after", String(opts.frames));
   const args = windowed ? ["--path", projectRoot, ...extra] : godotArgs(projectRoot, extra);
+  const command = `${binary} ${args.join(" ")}`;
 
   if (opts.frames !== undefined) {
     const timeoutMs = opts.timeoutMs ?? 120_000;
     const result = await runProcess(binary, args, { cwd: projectRoot, timeoutMs });
-    const report = summariseRun(result);
+    const report = summariseRun(result, command);
     last = { kind: "foreground", result, report };
     return { mode: "completed", report };
   }
@@ -159,15 +186,16 @@ export async function runProject(projectRoot: string, opts: RunProjectOptions = 
   return { mode: "background", pid: handle.pid };
 }
 
-/** Stopping something already stopped is not a failure — this always resolves, never throws. */
+/** Stopping something already stopped is not a failure — this always resolves, never throws, and
+ * `ok` is unconditionally true in both branches. */
 export function stopProject(): StopResult {
   if (!isBackgroundRunning()) {
-    return { stopped: false, pid: null, message: "No project is currently running." };
+    return { ok: true, stopped: false, pid: null, message: "No project is currently running." };
   }
   const handle = (last as { kind: "background"; handle: ProcessHandle }).handle;
   const pid = handle.pid;
   handle.kill();
-  return { stopped: true, pid, message: `Stopped running project (pid ${pid ?? "unknown"}).` };
+  return { ok: true, stopped: true, pid, message: `Stopped running project (pid ${pid ?? "unknown"}).` };
 }
 
 /**
@@ -207,7 +235,7 @@ export function getDebugOutput(opts: { maxBytes?: number } = {}): DebugOutput {
 
   if (last === null) {
     return shape(
-      { running: false, pid: null, ok: null, findings: [], exitCode: null, signal: null },
+      { running: false, pid: null, ok: null, findings: [], exitCode: null, signal: null, timedOut: false, durationMs: 0 },
       "",
       "",
       null
@@ -223,6 +251,8 @@ export function getDebugOutput(opts: { maxBytes?: number } = {}): DebugOutput {
         findings: last.report.findings,
         exitCode: last.report.exitCode,
         signal: null,
+        timedOut: last.report.timedOut,
+        durationMs: last.report.durationMs,
       },
       last.result.stdout,
       last.result.stderr,
@@ -245,8 +275,11 @@ export function getDebugOutput(opts: { maxBytes?: number } = {}): DebugOutput {
   // about a process the caller itself just killed.
   const ok = running ? null : !hasErrors && exitCode === 0;
 
+  // Background runs have no completion to time out on (RunProjectOptions.timeoutMs is documented
+  // as ignored for one; they end via stop_project instead), so timedOut is always false here, and
+  // there is no tracked start time to compute a duration from.
   return shape(
-    { running, pid: last.handle.pid, ok, findings, exitCode, signal },
+    { running, pid: last.handle.pid, ok, findings, exitCode, signal, timedOut: false, durationMs: 0 },
     stdout,
     stderr,
     signal !== null ? `The run did not exit on its own — it was terminated by ${signal}.` : null

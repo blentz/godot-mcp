@@ -4,12 +4,13 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { runProcess } from "../cli/process.js";
-import { parseBothStreams, type Finding } from "../cli/parse.js";
+import { parseBothStreams } from "../cli/parse.js";
 import { requireGodot, godotArgs } from "../cli/godot.js";
 import { resolveInProject, toResPath } from "../core/paths.js";
 import { existsInProject } from "../scene/io.js";
 import { GodotMcpError } from "../core/errors.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
+import { baseReport, type ToolReport } from "./report.js";
 
 /** Absolute path to the runtime helper GDScript, resolved relative to THIS module (see the same
  * comment in validate.ts for why: it must work from both src/ under tsx and dist/ once built). */
@@ -55,15 +56,11 @@ export function findMissingUidSidecars(projectRoot: string): string[] {
   return out;
 }
 
-export interface UidReport {
-  ok: boolean;
+export interface UidReport extends ToolReport {
   /** UID sidecars that were missing before the run and exist after it. */
   created: string[];
   /** UID sidecars that were missing before the run and are still missing after it. */
   stillMissing: string[];
-  findings: Finding[];
-  timedOut: boolean;
-  durationMs: number;
 }
 
 export interface UpdateProjectUidsOptions {
@@ -97,6 +94,7 @@ export async function updateProjectUids(
 
   const frames = opts.frames ?? 60;
   const args = godotArgs(projectRoot, ["--editor", "--quit-after", String(frames)]);
+  const command = `${binary} ${args.join(" ")}`;
   const result = await runProcess(binary, args, {
     cwd: projectRoot,
     timeoutMs: opts.timeoutMs ?? 120_000,
@@ -116,18 +114,12 @@ export async function updateProjectUids(
   // returned ok:true, created:[], stillMissing:['res://scripts/A.gd','res://scripts/B.gd']) is the
   // tool computing the answer and then ignoring it. Godot prints no error in that case, so
   // findings alone cannot see the failure — the scan must decide.
-  return {
-    ok: !result.timedOut && !hasErrors && stillMissing.length === 0,
-    created,
-    stillMissing,
-    findings,
-    timedOut: result.timedOut,
-    durationMs: result.durationMs,
-  };
+  const ok = !result.timedOut && !hasErrors && stillMissing.length === 0;
+
+  return { ...baseReport(result, command, findings, ok), created, stillMissing };
 }
 
-export interface MeshLibraryReport {
-  ok: boolean;
+export interface MeshLibraryReport extends ToolReport {
   /** The res:// path the library was saved to, from the helper's MCP_MESH_SAVED marker. Null on
    * failure. */
   outputPath: string | null;
@@ -136,9 +128,6 @@ export interface MeshLibraryReport {
   /** The helper script's own reported failure (e.g. "no meshes found"), from its MCP_MESH_ERROR
    * marker on stderr. Null on success. */
   error: string | null;
-  findings: Finding[];
-  timedOut: boolean;
-  durationMs: number;
 }
 
 export interface ExportMeshLibraryOptions {
@@ -185,6 +174,7 @@ export async function exportMeshLibrary(
 
   const scriptArgs = ["--script", EXPORT_MESH_LIBRARY_SCRIPT, "--", sceneRes, outputRes, ...(opts.meshItemNames ?? [])];
   const args = godotArgs(projectRoot, scriptArgs);
+  const command = `${binary} ${args.join(" ")}`;
   const result = await runProcess(binary, args, {
     cwd: projectRoot,
     timeoutMs: opts.timeoutMs ?? 60_000,
@@ -201,13 +191,10 @@ export async function exportMeshLibrary(
     !result.timedOut && result.exitCode === 0 && !hasErrors && helperErrors.length === 0 && saved.length > 0;
 
   return {
-    ok,
+    ...baseReport(result, command, findings, ok),
     outputPath: saved[0] ?? null,
     items,
     error: helperErrors[0] ?? null,
-    findings,
-    timedOut: result.timedOut,
-    durationMs: result.durationMs,
   };
 }
 

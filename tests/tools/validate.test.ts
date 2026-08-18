@@ -10,7 +10,7 @@ describe("summariseShaderCheck", () => {
       stdout: "MCP_SHADER_CHECK: res://a.gdshader\nMCP_SHADER_CHECK: res://b.gdshader\nMCP_SHADER_TOTAL: 2\n",
       stderr: `SHADER ERROR: Expected ',' or ')' after argument.\n          at: (null) (res://b.gdshader:4)\n`,
       exitCode: 0, timedOut: false, durationMs: 500,
-    });
+    }, "godot -s check_shaders.gd");
     expect(out.checked).toEqual(["res://a.gdshader", "res://b.gdshader"]);
     expect(out.ok).toBe(false);
     expect(out.findings[0]).toMatchObject({ file: "res://b.gdshader", line: 4 });
@@ -19,7 +19,7 @@ describe("summariseShaderCheck", () => {
   it("reports ok when a project has no shaders at all, and says so", () => {
     const out = summariseShaderCheck({
       stdout: "MCP_SHADER_TOTAL: 0\n", stderr: "", exitCode: 0, timedOut: false, durationMs: 200,
-    });
+    }, "godot -s check_shaders.gd");
     expect(out.ok).toBe(true);
     expect(out.checked).toEqual([]);
   });
@@ -50,7 +50,7 @@ describe("summariseShaderCheck", () => {
         "",
       ].join("\n"),
       exitCode: 0, timedOut: false, durationMs: 500,
-    });
+    }, "godot -s check_shaders.gd");
     expect(out.ok).toBe(false);
     expect(out.checked).toEqual(["res://good.gdshader", "res://bad1.gdshader", "res://bad2.gdshader"]);
     expect(out.findings).toHaveLength(2);
@@ -80,7 +80,7 @@ describe("summariseShaderCheck", () => {
         "",
       ].join("\n"),
       exitCode: 0, timedOut: false, durationMs: 500,
-    });
+    }, "godot -s check_shaders.gd");
     // The stdout finding belongs to no marker — cross-stream ordering carries no information — so
     // it stays unattributed rather than stealing bad1's marker.
     expect(out.findings[0]).toMatchObject({ file: null, line: 1 });
@@ -98,7 +98,7 @@ describe("summariseShaderCheck", () => {
         "",
       ].join("\n"),
       exitCode: 0, timedOut: false, durationMs: 100,
-    });
+    }, "godot -s check_shaders.gd");
     expect(out.ok).toBe(false);
     expect(out.findings[0]).toMatchObject({ source: "godot", file: null });
   });

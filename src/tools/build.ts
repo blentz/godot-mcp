@@ -7,13 +7,11 @@ import { requireDotnet } from "../cli/dotnet.js";
 import { requireGodot, godotArgs, findSolutionOrProject } from "../cli/godot.js";
 import { requireMonoForCsharp } from "../core/capability.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
+import { baseReport, type ToolReport } from "./report.js";
 
-export interface BuildReport {
-  ok: boolean;
-  findings: Finding[];
-  durationMs: number;
-  command: string;
-  timedOut?: boolean;
+export interface BuildReport extends ToolReport {
+  /** Human-readable note, currently set only on a timeout (`"Build timed out after Nms"`). Null-ish
+   * (absent) otherwise — findings carry the explanation for every other failure. */
   message?: string;
 }
 
@@ -42,11 +40,7 @@ export function summariseBuild(result: RunResult, command: string): BuildReport 
 
   if (result.timedOut) {
     return {
-      ok: false,
-      findings,
-      durationMs: result.durationMs,
-      command,
-      timedOut: true,
+      ...baseReport(result, command, findings, false),
       message: `Build timed out after ${result.durationMs}ms`,
     };
   }
@@ -57,12 +51,7 @@ export function summariseBuild(result: RunResult, command: string): BuildReport 
   // Decide verdict: if there are errors in findings, it's a failure regardless of exit code
   const ok = !hasErrors && result.exitCode === 0;
 
-  return {
-    ok,
-    findings,
-    durationMs: result.durationMs,
-    command,
-  };
+  return baseReport(result, command, findings, ok);
 }
 
 /**
@@ -86,22 +75,13 @@ export function summariseArtifactBuild(result: RunResult, command: string): Buil
 
   if (result.timedOut) {
     return {
-      ok: false,
-      findings,
-      durationMs: result.durationMs,
-      command,
-      timedOut: true,
+      ...baseReport(result, command, findings, false),
       message: `Build timed out after ${result.durationMs}ms`,
     };
   }
 
   const hasErrors = findings.some((f) => f.severity === "error");
-  return {
-    ok: !hasErrors && result.exitCode === 0,
-    findings,
-    durationMs: result.durationMs,
-    command,
-  };
+  return baseReport(result, command, findings, !hasErrors && result.exitCode === 0);
 }
 
 export async function buildCsharp(

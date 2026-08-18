@@ -2,23 +2,24 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RunResult } from "../cli/process.js";
 import { runProcess } from "../cli/process.js";
-import { parseDotnetTestOutput, parseMsbuildDiagnostics, type Finding, type TestResults } from "../cli/parse.js";
+import { parseDotnetTestOutput, parseMsbuildDiagnostics, type TestResults } from "../cli/parse.js";
 import { requireDotnet } from "../cli/dotnet.js";
 import { findSolutionOrProject } from "../cli/godot.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
+import { baseReport, type ToolReport } from "./report.js";
 
-export interface TestReport {
-  ok: boolean;
+export interface TestReport extends ToolReport {
   ranTests: boolean;
   results: TestResults | null;
-  buildFindings: Finding[];
-  durationMs: number;
-  command: string;
-  /** True when the run was killed at its timeout rather than finishing. Present for the same
-   * reason `BuildReport.timedOut` is: without it, `{ok:false, ranTests:false, results:null,
-   * buildFindings:[]}` is byte-identical for "we waited five minutes and gave up" and "the build
-   * failed and nothing parsed" — two situations calling for completely different next actions. */
-  timedOut?: boolean;
+  /** `findings` here means what it means on every other report — build/MSBuild diagnostics when
+   * `ranTests` is false, empty when `ranTests` is true (test failures live in `results` instead).
+   * `ranTests` is what actually distinguishes "the build failed before tests ran" from "tests ran
+   * and some failed"; the old name `buildFindings` added nothing that distinction didn't already
+   * say, so it was dropped in favour of the name every other report uses. Present for the same
+   * reason `BuildReport.timedOut` is: without `timedOut`, `{ok:false, ranTests:false,
+   * results:null, findings:[]}` is byte-identical for "we waited five minutes and gave up" and
+   * "the build failed and nothing parsed" — two situations calling for completely different next
+   * actions. */
 }
 
 /**
@@ -44,15 +45,11 @@ export function summariseTestRun(result: RunResult, command: string): TestReport
 
   if (result.timedOut) {
     return {
-      ok: false,
-      ranTests: false,
-      results: null,
       // Whatever MSBuild had already printed before the kill is real; keep it, for the same
       // reason summariseBuild does.
-      buildFindings: parseMsbuildDiagnostics(text),
-      durationMs: result.durationMs,
-      command,
-      timedOut: true,
+      ...baseReport(result, command, parseMsbuildDiagnostics(text), false),
+      ranTests: false,
+      results: null,
     };
   }
 
@@ -63,27 +60,19 @@ export function summariseTestRun(result: RunResult, command: string): TestReport
   if (testResults !== null) {
     const ok = testResults.failed === 0 && result.exitCode === 0;
     return {
-      ok,
+      ...baseReport(result, command, [], ok),
       ranTests: true,
       results: testResults,
-      buildFindings: [],
-      durationMs: result.durationMs,
-      command,
-      timedOut: false,
     };
   }
 
   // If no test results, the build must have failed — parse MSBuild diagnostics
-  const buildFindings = parseMsbuildDiagnostics(text);
+  const findings = parseMsbuildDiagnostics(text);
 
   return {
-    ok: false,
+    ...baseReport(result, command, findings, false),
     ranTests: false,
     results: null,
-    buildFindings,
-    durationMs: result.durationMs,
-    command,
-    timedOut: false,
   };
 }
 

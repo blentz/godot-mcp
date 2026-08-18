@@ -12,6 +12,7 @@ import { existsInProject } from "../scene/io.js";
 import { GodotMcpError } from "../core/errors.js";
 import { buildCsharp } from "./build.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
+import { baseReport, type ToolReport } from "./report.js";
 
 /**
  * Absolute path to the runtime helper GDScript, resolved relative to THIS module rather than
@@ -88,10 +89,8 @@ export async function validateScript(
   return { ok: verdictOk, findings };
 }
 
-export interface ShaderCheckReport {
-  ok: boolean;
+export interface ShaderCheckReport extends ToolReport {
   checked: string[];
-  findings: Finding[];
 }
 
 const SHADER_MARKER_RE = /^MCP_SHADER_CHECK: (.+)$/;
@@ -166,12 +165,12 @@ function parseAttributedStderr(stderr: string): Finding[] {
  * error such as `Error: Can't run project…` must not vanish), but are never attributed to a
  * marker, because cross-stream ordering carries no information.
  */
-export function summariseShaderCheck(result: RunResult): ShaderCheckReport {
+export function summariseShaderCheck(result: RunResult, command: string): ShaderCheckReport {
   const checked = [...collectMarkers(result.stdout), ...collectMarkers(result.stderr)];
   const findings = [...parseGodotOutput(result.stdout), ...parseAttributedStderr(result.stderr)];
 
   const hasErrors = findings.some((f) => f.severity === "error");
-  return { ok: !result.timedOut && !hasErrors, checked, findings };
+  return { ...baseReport(result, command, findings, !result.timedOut && !hasErrors), checked };
 }
 
 export interface CheckShadersOptions {
@@ -192,11 +191,12 @@ export async function checkShaders(
 ): Promise<ShaderCheckReport> {
   const { binary } = await requireGodot(projectRoot, opts.binary);
   const args = godotArgs(projectRoot, ["--script", CHECK_SHADERS_SCRIPT]);
+  const command = `${binary} ${args.join(" ")}`;
   const result = await runProcess(binary, args, {
     cwd: projectRoot,
     timeoutMs: opts.timeoutMs ?? 120_000,
   });
-  return summariseShaderCheck(result);
+  return summariseShaderCheck(result, command);
 }
 
 export function registerValidateTools(server: McpServer): void {

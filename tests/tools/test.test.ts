@@ -29,13 +29,13 @@ describe("summariseTestRun", () => {
     expect(r.ok).toBe(false);
     expect(r.ranTests).toBe(false);
     expect(r.results).toBe(null);
-    expect(r.buildFindings).toHaveLength(2);
+    expect(r.findings).toHaveLength(2);
   });
 });
 
 describe("summariseTestRun timeout vs build failure", () => {
   // Before `timedOut`, the timeout branch returned {ok:false, ranTests:false, results:null,
-  // buildFindings:[]} — byte-identical to "the build failed and nothing parsed". Five minutes of
+  // findings:[]} — byte-identical to "the build failed and nothing parsed". Five minutes of
   // waiting and a compile error are not the same fact and do not call for the same next action.
   it("marks a timeout as such, distinguishably from a build failure that parsed nothing", () => {
     const timedOut = summariseTestRun(
@@ -57,7 +57,7 @@ describe("summariseTestRun timeout vs build failure", () => {
       stderr: "", exitCode: null, timedOut: true, durationMs: 300000,
     }, "dotnet test");
     expect(r.timedOut).toBe(true);
-    expect(r.buildFindings).toHaveLength(1);
+    expect(r.findings).toHaveLength(1);
   });
 
   it("marks a passing run as not timed out", () => {
@@ -75,6 +75,6 @@ describe("summariseTestRun timeout vs build failure", () => {
       exitCode: 1, timedOut: false, durationMs: 500,
     }, "dotnet test");
     expect(r.ranTests).toBe(false);
-    expect(r.buildFindings).toHaveLength(1);
+    expect(r.findings).toHaveLength(1);
   });
 });

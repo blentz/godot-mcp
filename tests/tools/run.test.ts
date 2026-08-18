@@ -10,7 +10,7 @@ describe("summariseRun", () => {
   it("reports FAILURE when scripts failed to instantiate, even though Godot exited 0", () => {
     const r = summariseRun({
       stdout: "", stderr: fx("godot-autoload-failure.txt"), exitCode: 0, timedOut: false, durationMs: 2000,
-    });
+    }, "godot");
     expect(r.ok).toBe(false);
     expect(r.findings.length).toBeGreaterThan(0);
   });
@@ -19,20 +19,20 @@ describe("summariseRun", () => {
     const r = summariseRun({
       stdout: "", stderr: "Godot Engine v4.7.stable.mono.official - https://godotengine.org\n",
       exitCode: 0, timedOut: false, durationMs: 2000,
-    });
+    }, "godot");
     expect(r.ok).toBe(true);
     expect(r.findings).toEqual([]);
   });
 
   it("reports failure on a non-zero exit even with no parseable findings", () => {
-    const r = summariseRun({ stdout: "", stderr: "", exitCode: 1, timedOut: false, durationMs: 100 });
+    const r = summariseRun({ stdout: "", stderr: "", exitCode: 1, timedOut: false, durationMs: 100 }, "godot");
     expect(r.ok).toBe(false);
   });
 
   it("surfaces a C# exception from a run", () => {
     const r = summariseRun({
       stdout: "", stderr: fx("csharp-runtime-exception.txt"), exitCode: 0, timedOut: false, durationMs: 500,
-    });
+    }, "godot");
     expect(r.ok).toBe(false);
     expect(r.findings.some((f) => f.source === "csharp" && f.line === 16)).toBe(true);
   });
@@ -45,14 +45,14 @@ describe("summariseRun", () => {
   it("reports failure with findings when the only error is on stdout, not stderr (P16)", () => {
     const r = summariseRun({
       stdout: fx("godot-cannot-run.txt"), stderr: "", exitCode: 1, timedOut: false, durationMs: 150,
-    });
+    }, "godot");
     expect(r.ok).toBe(false);
     expect(r.findings.length).toBeGreaterThan(0);
     expect(r.findings.some((f) => /no main scene/.test(f.message))).toBe(true);
   });
 
   it("reports a timeout as failure and says so, rather than as an empty success", () => {
-    const r = summariseRun({ stdout: "", stderr: "", exitCode: null, timedOut: true, durationMs: 120000 });
+    const r = summariseRun({ stdout: "", stderr: "", exitCode: null, timedOut: true, durationMs: 120000 }, "godot");
     expect(r.ok).toBe(false);
     expect(r.timedOut).toBe(true);
   });
