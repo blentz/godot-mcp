@@ -226,6 +226,12 @@ func _initialize() -> void:
 	var scr = node.get_script()
 	if scr != null:
 		for d in scr.get_script_property_list():
+			# P23: skip the type-0 category header naming the class. Measured on a real
+			# project: FloorController has NO exports, yet its property list is
+			# ["FloorController"]. Without this filter, asking whether the property
+			# "FloorController" exists on that node answers yes.
+			if int(d.get("type", 0)) == 0:
+				continue
 			if String(d.get("name", "")) == prop:
 				printerr("MCP_CHECK_FOUND: script|", d.get("type"), "|", type_string(int(d.get("type", 0))))
 				printerr("MCP_CHECK_DONE: 1")
@@ -243,6 +249,8 @@ func _initialize() -> void:
 	var names := []
 	if scr != null:
 		for d in scr.get_script_property_list():
+			if int(d.get("type", 0)) == 0:
+				continue
 			names.append(String(d.get("name", "")))
 	for d in ClassDB.class_get_property_list(cls, false):
 		names.append(String(d.get("name", "")))
@@ -277,6 +285,15 @@ it("reports a property that does not exist, with near-name suggestions", () => {
   expect(r.exists).toBe(false);
   expect(r.ok).toBe(true);            // the question was answered; the answer is "no"
   expect(r.suggestions).toContain("position");
+});
+
+it("does not treat the script's category header as a property", () => {
+  // Measured: a C# node with no exports still reports one type-0 entry named
+  // after its class. Matching it would answer "yes" for a property that is
+  // really the class name.
+  const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: FloorController\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_FOUND: none||\nMCP_CHECK_DONE: 1\n`;
+  const r = summarisePropertyCheck(R(text), "godot", ".", "FloorController");
+  expect(r.exists).toBe(false);
 });
 
 it("fails when the node does not exist, rather than reporting the property absent", () => {
