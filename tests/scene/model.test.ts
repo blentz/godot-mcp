@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   parseSceneFile, serializeSceneFile, getAttr, setAttr, getEntry, setEntry, removeEntry, quote, unquote,
+  type SceneBlock,
 } from "../../src/scene/model.js";
 
 const FIXTURES = path.join(import.meta.dirname, "../fixtures/scenes");
@@ -20,6 +21,12 @@ layout_mode = 2
 `;
 
 describe("parseSceneFile", () => {
+  it("keeps a first heading that has no entries and no trailing lines", () => {
+    const text = '[gd_scene format=3]\n[node name="A" type="Node"]\n';
+    expect(serializeSceneFile(parseSceneFile(text))).toBe(text);
+    expect(parseSceneFile(text).map((b) => b.type)).toEqual(["gd_scene", "node"]);
+  });
+
   it("splits into typed blocks", () => {
     const blocks = parseSceneFile(SAMPLE);
     const types = blocks.map((b) => b.type).filter(Boolean);
@@ -56,12 +63,50 @@ describe("parseSceneFile", () => {
 });
 
 describe("mutation helpers", () => {
-  it("setAttr quotes the value and clears raw so the heading regenerates", () => {
+  it("setAttr quotes the value and splices it into the verbatim heading", () => {
     const blocks = parseSceneFile(SAMPLE);
     const panel = blocks.find((b) => getAttr(b, "name") === "Panel")!;
     setAttr(panel, "name", "Renamed");
-    expect(panel.raw).toBe(null);
+    expect(panel.raw).toBe('[node name="Renamed" type="Control"]');
+    expect(getAttr(panel, "name")).toBe("Renamed");
     expect(serializeSceneFile(blocks)).toContain('[node name="Renamed" type="Control"]');
+  });
+
+  it("setAttr preserves attribute values containing unquoted spaces", () => {
+    const text =
+      '[node name="Btn" type="Button" parent="." groups=["ui", "hud"]]\n' +
+      '[connection signal="pressed" from="Btn" to="." method="_on_p" binds= [1, 2]]\n';
+    const blocks = parseSceneFile(text);
+    setAttr(blocks[0], "name", "Button2");
+    setAttr(blocks[1], "from", "Button2");
+    expect(serializeSceneFile(blocks)).toBe(
+      '[node name="Button2" type="Button" parent="." groups=["ui", "hud"]]\n' +
+        '[connection signal="pressed" from="Button2" to="." method="_on_p" binds= [1, 2]]\n'
+    );
+  });
+
+  it("parseAttrs reads a bracketed value with spaces as one token", () => {
+    const [block] = parseSceneFile('[node name="Btn" groups=["ui", "hud"]]\n');
+    expect(block.attrs.groups).toBe('["ui", "hud"]');
+  });
+
+  it("setAttr appends an attribute the heading does not have", () => {
+    const blocks = parseSceneFile('[node name="Btn" type="Button"]\n');
+    setAttr(blocks[0], "parent", "Root");
+    expect(blocks[0].raw).toBe('[node name="Btn" type="Button" parent="Root"]');
+  });
+
+  it("setAttr survives a value containing an escaped quote", () => {
+    const blocks = parseSceneFile('[node name="a\\"b" type="Node" parent="."]\n');
+    expect(getAttr(blocks[0], "name")).toBe('a"b');
+    setAttr(blocks[0], "parent", "Up");
+    expect(blocks[0].raw).toBe('[node name="a\\"b" type="Node" parent="Up"]');
+  });
+
+  it("setAttr on a from-scratch block renders from attrs", () => {
+    const block: SceneBlock = { raw: null, type: "node", attrs: {}, entries: [], trailing: [] };
+    setAttr(block, "name", "Fresh");
+    expect(serializeSceneFile([block])).toBe('[node name="Fresh"]');
   });
 
   it("setEntry replaces in place and preserves entry order", () => {
@@ -115,6 +160,17 @@ describe("no-space key=value (project.godot style)", () => {
     expect(getEntry(preamble, "config_version")).toBe("5");
     const app = blocks.find((b) => b.type === "application")!;
     expect(getEntry(app, "config/name")).toBe('"Pyro III"');
+  });
+
+  it("reads digit-leading TileSet keys from the real tiles.tres fixture", () => {
+    const text = fs.readFileSync(path.join(FIXTURES, "tiles.tres"), "utf8");
+    const blocks = parseSceneFile(text);
+    const atlas = blocks.find((b) => b.type === "sub_resource")!;
+    expect(getEntry(atlas, "0:0/0")).toBe("0");
+    expect(getEntry(atlas, "3:0/0")).toBe("0");
+    expect(atlas.entries.map((e) => e.key)).toEqual([
+      "texture", "0:0/0", "1:0/0", "2:0/0", "3:0/0",
+    ]);
   });
 });
 

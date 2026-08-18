@@ -1,4 +1,4 @@
-import { getAttr, quote, type SceneBlock } from "./model.js";
+import { getAttr, quote, setAttrToken, type SceneBlock } from "./model.js";
 
 function baseSlug(resPath: string): string {
   const file = resPath.split("/").pop() ?? resPath;
@@ -47,8 +47,9 @@ export function ensureExtResource(
   const header = blocks.find((b) => b.type === "gd_scene" || b.type === "gd_resource");
   if (header) {
     const current = Number(getAttr(header, "load_steps") ?? "1");
-    header.attrs.load_steps = String(Number.isFinite(current) ? current + 1 : 2);
-    header.raw = null;
+    // setAttrToken, not a bare attrs write plus `raw = null`: the header must keep its verbatim
+    // line so its uid and any attribute this parser cannot read survive the edit.
+    setAttrToken(header, "load_steps", String(Number.isFinite(current) ? current + 1 : 2));
   }
 
   return id;

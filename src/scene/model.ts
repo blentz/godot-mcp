@@ -1,3 +1,5 @@
+import { GodotMcpError } from "../core/errors.js";
+
 export interface SceneEntry {
   key: string;
   /** The literal separator between key and value, e.g. " = " or "=". Preserved for byte-exactness. */
@@ -9,7 +11,12 @@ export interface SceneEntry {
 }
 
 export interface SceneBlock {
-  /** Original heading line, verbatim. null for the preamble and for blocks whose attrs were edited. */
+  /**
+   * Original heading line, verbatim. null only for the preamble and for blocks constructed from
+   * scratch (which have no source line to preserve). Editing an attribute does NOT clear it:
+   * `setAttr` splices the new value into this string textually so every other byte of the
+   * heading survives — see the comment on `setAttrToken`.
+   */
   raw: string | null;
   /** Section type: "gd_scene", "ext_resource", "node", "sub_resource", "connection", … null for preamble. */
   type: string | null;
@@ -35,8 +42,94 @@ export interface SceneBlock {
 const HEADING = /^\[([a-z_]+)(?:\s+(.*))?\]$/;
 // Separator is captured verbatim (group 2) so any amount of surrounding whitespace —
 // including none, as Godot writes project.godot ("config_version=5") — round-trips exactly.
-const KV = /^([A-Za-z_][A-Za-z0-9_/.:]*)(\s*=\s*)(.*)$/;
+//
+// The first character class admits digits: real .tres files use digit-leading keys, e.g. a
+// TileSetAtlasSource writes `0:0/0 = 0` for every tile it defines. Requiring a letter filed
+// those lines as opaque text on the preceding entry, so `getEntry` could not see them at all —
+// bytes still round-tripped, which is precisely why that was invisible.
+const KV = /^([A-Za-z0-9_][A-Za-z0-9_/.:]*)(\s*=\s*)(.*)$/;
+// Fallback only; see parseAttrs. Cannot represent a value containing an unquoted space.
 const ATTR = /([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*"|\S+)/g;
+const ATTR_KEY = /^[A-Za-z_][A-Za-z0-9_]*/;
+
+/** One `key=value` token located inside a heading's attribute list, by character offset. */
+interface AttrSpan {
+  key: string;
+  /** Offset of the first character of `key`. */
+  start: number;
+  /** Offset of the first character of the value token (after `=` and any padding). */
+  valueStart: number;
+  /** Offset one past the last character of the value token. */
+  valueEnd: number;
+}
+
+/**
+ * Find the end of a heading attribute's value token, starting at `from`.
+ *
+ * A value is delimited by whitespace at nesting depth zero, so `groups=["ui", "hud"]` and
+ * `binds=[1, 2]` — which contain spaces — are scanned as single tokens by tracking bracket
+ * depth and quoting, rather than being cut at the first space the way a `\S+` regex would.
+ * A `]` at depth zero is the heading's own closing bracket and ends the token.
+ */
+function scanValueEnd(source: string, from: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let i = from;
+  for (; i < source.length; i++) {
+    const c = source[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (c === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "}") depth--;
+    else if (c === "]") {
+      if (depth === 0) break;
+      depth--;
+    } else if (/\s/.test(c) && depth === 0) break;
+  }
+  return i;
+}
+
+/**
+ * Tokenise a heading's attribute list (the text between `[gd_scene ` and the closing `]`).
+ * Returns null if the text does not tokenise cleanly as a sequence of `key=value` pairs, so
+ * callers can decide whether to fall back or to refuse.
+ */
+function scanAttrSpans(source: string): AttrSpan[] | null {
+  const spans: AttrSpan[] = [];
+  let i = 0;
+  while (i < source.length) {
+    if (/\s/.test(source[i])) {
+      i++;
+      continue;
+    }
+    const key = ATTR_KEY.exec(source.slice(i));
+    if (!key) return null;
+    const start = i;
+    i += key[0].length;
+    while (i < source.length && /\s/.test(source[i])) i++;
+    if (source[i] !== "=") return null;
+    i++;
+    while (i < source.length && /\s/.test(source[i])) i++;
+    const valueStart = i;
+    const valueEnd = scanValueEnd(source, i);
+    if (valueEnd === valueStart) return null;
+    spans.push({ key: key[0], start, valueStart, valueEnd });
+    i = valueEnd;
+  }
+  return spans;
+}
 
 /** Net bracket depth of a line, ignoring brackets inside double-quoted strings. */
 function bracketDelta(s: string): number {
@@ -66,6 +159,13 @@ function bracketDelta(s: string): number {
 export function parseAttrs(source: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!source) return out;
+  const spans = scanAttrSpans(source);
+  if (spans) {
+    for (const s of spans) out[s.key] = source.slice(s.valueStart, s.valueEnd);
+    return out;
+  }
+  // Heading did not tokenise; fall back to the regex so readers still see what it can find.
+  // `raw` is what gets written back, so a partial attrs map here cannot corrupt the file.
   ATTR.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = ATTR.exec(source)) !== null) out[m[1]] = m[2];
@@ -127,12 +227,14 @@ export function parseSceneFile(text: string): SceneBlock[] {
 
     const heading = HEADING.exec(line);
     if (heading) {
-      // Omit an entirely empty preamble block (no headings seen yet, and the
-      // block has accumulated no entries or trailing lines) so that a file
-      // beginning directly with a heading yields that heading as blocks[0].
-      // It contributes nothing to serialization either way, so dropping it
-      // is round-trip-safe.
-      if (blocks.length > 0 || current.entries.length > 0 || current.trailing.length > 0) {
+      // Omit an entirely empty preamble block (no heading of its own, and no entries or
+      // trailing lines) so that a file beginning directly with a heading yields that heading
+      // as blocks[0]. It contributes nothing to serialization, so dropping it is round-trip
+      // safe. The test MUST be `current.type !== null`, not `blocks.length > 0`: with the
+      // latter, a first block that is a real heading carrying no entries and no trailing
+      // lines — e.g. `[gd_scene format=3]` followed immediately by `[node …]` — was itself
+      // dropped, silently deleting the heading from the file.
+      if (current.type !== null || current.entries.length > 0 || current.trailing.length > 0) {
         blocks.push(current);
       }
       current = { raw: line, type: heading[1], attrs: parseAttrs(heading[2]), entries: [], trailing: [], lineEnding: ending };
@@ -155,6 +257,11 @@ export function parseSceneFile(text: string): SceneBlock[] {
   return blocks;
 }
 
+/**
+ * Render a block's heading. A parsed block keeps its verbatim `raw` line — edits are spliced
+ * into it by `setAttrToken`, never regenerated — so this only ever builds a heading for a block
+ * constructed from scratch, whose attribute values this module quoted itself.
+ */
 function renderHeading(block: SceneBlock): string {
   if (block.raw !== null) return block.raw;
   const attrs = Object.entries(block.attrs)
@@ -181,9 +288,53 @@ export function getAttr(block: SceneBlock, name: string): string | null {
   return unquote(block.attrs[name]);
 }
 
+/**
+ * Set one heading attribute to a raw, already-formatted token (no quoting applied).
+ *
+ * When the block has a `raw` heading, the new token is spliced into that string by textual
+ * substitution: the attribute's existing `key=value` token is located by offset and only its
+ * value is replaced, so every other byte of the line — including attributes this parser cannot
+ * represent — survives untouched. Regenerating the whole heading from `attrs` instead would
+ * silently destroy any value the attribute scanner mis-tokenised; the historical bug truncated
+ * `groups=["ui", "hud"]` to `groups=["ui",` (an unloadable scene) and dropped a connection's
+ * `binds` entirely (a scene that loads and then fires signals with the wrong arity).
+ *
+ * An attribute absent from `raw` is appended just before the closing `]`.
+ *
+ * Blocks built from scratch have `raw === null` and are rendered from `attrs` by
+ * `renderHeading`. That is safe because every value in such a block was produced by `quote`
+ * here in this module, so the lossy tokenisation path is unreachable for them.
+ */
+export function setAttrToken(block: SceneBlock, name: string, token: string): void {
+  block.attrs[name] = token;
+  if (block.raw === null) return;
+
+  const heading = HEADING.exec(block.raw);
+  const attrText = heading?.[2] ?? "";
+  const spans = heading ? scanAttrSpans(attrText) : null;
+  if (!heading || !spans) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `Cannot edit attribute "${name}": the heading ${JSON.stringify(block.raw)} does not ` +
+        `tokenise as a sequence of key=value attributes, and rewriting it from the parsed ` +
+        `attributes would lose whatever this parser could not read. Edit the file by hand.`
+    );
+  }
+
+  // HEADING anchors the closing "]" at the end of the line and `(.*)` is greedy, so the
+  // attribute text occupies exactly the characters just before it.
+  const closeIndex = block.raw.length - 1;
+  const base = closeIndex - attrText.length;
+  const span = spans.find((s) => s.key === name);
+
+  block.raw = span
+    ? block.raw.slice(0, base + span.valueStart) + token + block.raw.slice(base + span.valueEnd)
+    : block.raw.slice(0, closeIndex) + ` ${name}=${token}` + block.raw.slice(closeIndex);
+}
+
+/** Set one heading attribute to a quoted string value. See `setAttrToken`. */
 export function setAttr(block: SceneBlock, name: string, value: string): void {
-  block.attrs[name] = quote(value);
-  block.raw = null;
+  setAttrToken(block, name, quote(value));
 }
 
 export function getEntry(block: SceneBlock, key: string): string | undefined {
