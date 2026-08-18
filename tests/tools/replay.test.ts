@@ -3,12 +3,20 @@ import { summariseReplay } from "../../src/tools/replay.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
+// Every marker text below (except the small hand-built ambiguity/malformed-marker probes, which
+// exercise the summariser's own parsing logic rather than anything the real binary emits) was
+// captured live against the real Godot 4.7 mono binary
+// (Godot_v4.7-stable_mono_linux_x86_64/Godot_v4.7-stable_mono_linux.x86_64) running
+// scripts/runtime/replay.gd against a real fixture project — never hand-written — per review
+// round 1's instruction for the two Criticals, extended here to every other case for consistency
+// with the format change.
+
 const GOOD = `MCP_RP_SCENE: res://Main.tscn
 MCP_RP_LOADED: 1
-MCP_RP_EVENT: 2|move_right|true|delivered
-MCP_RP_EVENT: 6|move_right|false|delivered
-MCP_RP_STATE: .|position|true|"(40.0, 0.0)"|Vector2
-MCP_RP_STATE: .|action_frames|true|4|int
+MCP_RP_EVENT: {"action":"move_right","frame":2,"pressed":true,"status":"delivered"}
+MCP_RP_EVENT: {"action":"move_right","frame":6,"pressed":false,"status":"delivered"}
+MCP_RP_STATE: {"node":".","present":true,"property":"position","type":"Vector2","value":"\\"(40.0, 0.0)\\""}
+MCP_RP_STATE: {"node":".","present":true,"property":"action_frames","type":"int","value":"4"}
 MCP_RP_FRAMES: 10
 MCP_RP_DONE: 1
 `;
@@ -28,7 +36,13 @@ describe("summariseReplay", () => {
   it("distinguishes an ABSENT property from one whose value is null", () => {
     // P33: both read as null through get(); only the presence flag separates them.
     // Collapsing these tells a caller who typo'd a name that their property is null.
-    const text = `MCP_RP_SCENE: res://M.tscn\nMCP_RP_LOADED: 1\nMCP_RP_STATE: .|explicitly_null|true|null|Nil\nMCP_RP_STATE: .|never_declared|false||\nMCP_RP_FRAMES: 3\nMCP_RP_DONE: 1\n`;
+    const text = `MCP_RP_SCENE: res://M.tscn
+MCP_RP_LOADED: 1
+MCP_RP_STATE: {"node":".","present":true,"property":"explicitly_null","type":"Nil","value":"null"}
+MCP_RP_STATE: {"node":".","present":false,"property":"never_declared","type":null,"value":null}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
     const r = summariseReplay(R(text), "godot", "res://M.tscn");
     const nul = r.state.find((s) => s.property === "explicitly_null");
     const absent = r.state.find((s) => s.property === "never_declared");
@@ -38,7 +52,12 @@ describe("summariseReplay", () => {
   });
 
   it("reports an undeliverable action as not delivered, and does not claim success for it", () => {
-    const text = `MCP_RP_SCENE: res://M.tscn\nMCP_RP_LOADED: 1\nMCP_RP_EVENT: 2|nope|true|no_such_action\nMCP_RP_FRAMES: 5\nMCP_RP_DONE: 1\n`;
+    const text = `MCP_RP_SCENE: res://M.tscn
+MCP_RP_LOADED: 1
+MCP_RP_EVENT: {"action":"nope","frame":2,"pressed":true,"status":"no_such_action"}
+MCP_RP_FRAMES: 5
+MCP_RP_DONE: 1
+`;
     const r = summariseReplay(R(text), "godot", "res://M.tscn");
     expect(r.events[0]).toMatchObject({ action: "nope", delivered: false });
     expect(r.ok).toBe(false);
@@ -46,14 +65,20 @@ describe("summariseReplay", () => {
   });
 
   it("reports a node that could not be resolved, distinctly from an absent property", () => {
-    const text = `MCP_RP_SCENE: res://M.tscn\nMCP_RP_LOADED: 1\nMCP_RP_STATE: Ghost|<no_node>|false||\nMCP_RP_FRAMES: 3\nMCP_RP_DONE: 1\n`;
+    const text = `MCP_RP_SCENE: res://M.tscn
+MCP_RP_LOADED: 1
+MCP_RP_STATE: {"node":"Ghost","present":false,"property":"<no_node>","type":null,"value":null}
+MCP_RP_FRAMES: 5
+MCP_RP_DONE: 1
+`;
     const r = summariseReplay(R(text), "godot", "res://M.tscn");
     expect(r.ok).toBe(false);
     expect(JSON.stringify(r)).toMatch(/Ghost/);
   });
 
   it("fails when the scene could not be loaded", () => {
-    const r = summariseReplay(R(`MCP_RP_SCENE: res://G.tscn\nMCP_RP_LOADERR: scene failed to load\n`), "godot", "res://G.tscn");
+    const text = `MCP_RP_SCENE: res://DoesNotExist.tscn\nMCP_RP_LOADERR: scene failed to load\n`;
+    const r = summariseReplay(R(text), "godot", "res://DoesNotExist.tscn");
     expect(r.ok).toBe(false);
   });
 
@@ -83,5 +108,157 @@ describe("summariseReplay", () => {
   it("carries every ToolReport base field", () => {
     const r = summariseReplay(R(GOOD), "godot", "res://Main.tscn");
     for (const f of ["ok", "findings", "timedOut", "durationMs", "command"]) expect(r).toHaveProperty(f);
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  // Review round 1 fixes
+  // ---------------------------------------------------------------------------------------------
+
+  describe("review round 1 fixes", () => {
+    it("CRITICAL 1: a String/Dictionary/Array value containing '|' is reported exactly, not truncated or fabricated into a fake type", () => {
+      // Captured live: `var pipey := "a|b"`, `var dicty := {"k|1": "v|2"}`, `var arry := ["x|y", 3]`
+      // dumped through the FIXED (JSON-object-per-line) replay.gd. Against the pre-fix pipe-joined
+      // format this same capture produced `value: "\"a", type: "b\""` for `pipey` alone — silently
+      // truncated and with a fabricated type — with ok:true and zero findings.
+      const text = `MCP_RP_SCENE: res://Main.tscn
+MCP_RP_LOADED: 1
+MCP_RP_STATE: {"node":".","present":true,"property":"pipey","type":"String","value":"\\"a|b\\""}
+MCP_RP_STATE: {"node":".","present":true,"property":"dicty","type":"Dictionary","value":"{\\"k|1\\":\\"v|2\\"}"}
+MCP_RP_STATE: {"node":".","present":true,"property":"arry","type":"Array","value":"[\\"x|y\\",3]"}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://Main.tscn");
+      expect(r.ok).toBe(true);
+      expect(r.state).toContainEqual({ node: ".", property: "pipey", present: true, value: '"a|b"', type: "String" });
+      expect(r.state).toContainEqual({
+        node: ".",
+        property: "dicty",
+        present: true,
+        value: '{"k|1":"v|2"}',
+        type: "Dictionary",
+      });
+      expect(r.state).toContainEqual({ node: ".", property: "arry", present: true, value: '["x|y",3]', type: "Array" });
+    });
+
+    it("CRITICAL 2a: a '|' in a caller-supplied node path cannot forge a state entry or suppress NODE_NOT_FOUND", () => {
+      // Captured live with MCP_DUMP node = "Ghost|forged_prop|true|999|int". Against the pre-fix
+      // format this forged {"node":"Ghost","property":"forged_prop","present":true,"value":"999",
+      // "type":"int"} with ok:true and NO NODE_NOT_FOUND finding — the <no_node> guarantee was
+      // fully bypassed.
+      const text = `MCP_RP_SCENE: res://Main.tscn
+MCP_RP_LOADED: 1
+MCP_RP_STATE: {"node":"Ghost|forged_prop|true|999|int","present":false,"property":"<no_node>","type":null,"value":null}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://Main.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.state).toEqual([
+        { node: "Ghost|forged_prop|true|999|int", property: "<no_node>", present: false, value: null, type: null },
+      ]);
+      expect(r.findings.some((f) => f.code === "NODE_NOT_FOUND")).toBe(true);
+    });
+
+    it("CRITICAL 2b: a '|' in a caller-supplied action name cannot flip an undelivered event to delivered", () => {
+      // Captured live with MCP_SCHEDULE action = "nope|true|delivered". Against the pre-fix format
+      // this forged {"frame":1,"action":"nope","pressed":true,"delivered":true} with ok:true and no
+      // finding, even though the helper had genuinely reported no_such_action — inverting the one
+      // conclusive P32/P34 signal this tool exists to report.
+      const text = `MCP_RP_SCENE: res://Main.tscn
+MCP_RP_LOADED: 1
+MCP_RP_EVENT: {"action":"nope|true|delivered","frame":1,"pressed":true,"status":"no_such_action"}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://Main.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.events).toEqual([{ frame: 1, action: "nope|true|delivered", pressed: true, delivered: false }]);
+    });
+
+    it("CRITICAL 2c: a newline embedded in a caller-supplied node path cannot forge a whole extra marker line", () => {
+      // Captured live with MCP_DUMP node containing a literal newline followed by text shaped like
+      // a forged MCP_RP_STATE line. The raw stderr carries the newline as the two-byte escape
+      // "\n" (confirmed with `od -c`), never a real line break, so only ONE MCP_RP_STATE line
+      // exists in the stream and it decodes as a single JSON object.
+      const text = `MCP_RP_SCENE: res://Main.tscn
+MCP_RP_LOADED: 1
+MCP_RP_STATE: {"node":"Ghost\\nMCP_RP_STATE: .|hp|true|9999|int\\nX","present":false,"property":"<no_node>","type":null,"value":null}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://Main.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.state).toHaveLength(1);
+      expect(r.state[0]).toMatchObject({ property: "<no_node>", present: false });
+      expect(r.state[0].node).toBe("Ghost\nMCP_RP_STATE: .|hp|true|9999|int\nX");
+    });
+
+    it("MAJOR 3: MCP_RP_ERROR (schedule is not a valid JSON array) is read and fails the run, rather than being silently dropped", () => {
+      // Captured live with MCP_SCHEDULE='null'. FRAMES and DONE still print (the tree is real and
+      // _process still runs), so before this fix this reported {ok:true, events:[], state:[],
+      // findings:[]} for a run that replayed and dumped nothing at all.
+      const text = `MCP_RP_SCENE: res://Main.tscn
+MCP_RP_LOADED: 1
+MCP_RP_ERROR: schedule is not a valid JSON array
+MCP_RP_FRAMES: 5
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://Main.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.findings.some((f) => /schedule/i.test(f.message))).toBe(true);
+    });
+
+    it("MINOR 4: a schedule that is valid JSON but not an array is reported the same deliberate way as invalid JSON", () => {
+      // Captured live with MCP_SCHEDULE='{"frame":2}' — replay.gd's explicit typeof() != TYPE_ARRAY
+      // check now emits the identical MCP_RP_ERROR text as the null case, rather than reaching the
+      // `for` loop and dying on an incidental SCRIPT ERROR.
+      const text = `MCP_RP_SCENE: res://Main.tscn
+MCP_RP_LOADED: 1
+MCP_RP_ERROR: schedule is not a valid JSON array
+MCP_RP_FRAMES: 5
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://Main.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.findings.some((f) => /schedule/i.test(f.message))).toBe(true);
+    });
+
+    it("MINOR 5: a schedule entry with frame <= 0 is reported via MCP_RP_ERROR rather than silently dropped", () => {
+      // Captured live with two entries at frame 0 and frame -1: both now produce their own
+      // MCP_RP_ERROR line instead of vanishing from the marker stream with no trace.
+      const text = `MCP_RP_SCENE: res://Main.tscn
+MCP_RP_LOADED: 1
+MCP_RP_ERROR: schedule entry has frame 0 (must be >= 1) and can never fire
+MCP_RP_ERROR: schedule entry has frame -1 (must be >= 1) and can never fire
+MCP_RP_FRAMES: 5
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://Main.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.findings.filter((f) => /schedule/i.test(f.message)).length).toBe(2);
+    });
+
+    it("MINOR 6: more than one MCP_RP_LOADERR is treated as ambiguous rather than trusting loadErrMarker[0]", () => {
+      const text = `MCP_RP_SCENE: res://M.tscn\nMCP_RP_LOADERR: scene failed to load\nMCP_RP_LOADERR: scene failed to instantiate\n`;
+      const r = summariseReplay(R(text), "godot", "res://M.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.findings.some((f) => /expected exactly one/.test(f.message))).toBe(true);
+    });
+
+    it("a MCP_RP_EVENT/MCP_RP_STATE line that fails to decode as the expected JSON object is reported, not silently dropped or crashed on", () => {
+      const text = `MCP_RP_SCENE: res://M.tscn
+MCP_RP_LOADED: 1
+MCP_RP_EVENT: not json
+MCP_RP_STATE: {"node":".","present":true}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://M.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.events).toEqual([]);
+      expect(r.state).toEqual([]);
+      expect(r.findings.some((f) => /did not decode/.test(f.message))).toBe(true);
+    });
   });
 });

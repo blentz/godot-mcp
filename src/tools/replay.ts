@@ -14,9 +14,9 @@ import { baseReport, type ToolReport } from "./report.js";
  *   `input_calls: 0`. replay.gd instead synthesizes a real `InputEvent` from
  *   `InputMap.action_get_events(action)[0].duplicate()` and feeds it through
  *   `Input.parse_input_event()`, which drives both the polling AND the `_input`/`_unhandled_input`
- *   paths. `MCP_RP_EVENT`'s fourth field (`delivered` iff the event was actually fed) is what lets
- *   this summariser tell a caller their action never reached the tree at all, rather than silently
- *   reporting a partial replay as complete.
+ *   paths. `MCP_RP_EVENT`'s `status` field (`"delivered"` iff the event was actually fed) is what
+ *   lets this summariser tell a caller their action never reached the tree at all, rather than
+ *   silently reporting a partial replay as complete.
  * - P33 (null vs. absent): a property explicitly set to `null` and one never declared both read as
  *   `null` through `get()`/`var_to_str()` — only `name in target` tells them apart. `MCP_RP_STATE`
  *   carries that as an explicit `present` field, and this summariser NEVER infers presence from
@@ -35,13 +35,61 @@ import { baseReport, type ToolReport } from "./report.js";
  * `MCP_RP_LOADED: 0` is treated as a full failure, not a partial success, exactly as
  * `summariseScreenshot`/`summariseScriptInfo` already do for their own LOADED markers.
  *
+ * Review round 1, CRITICAL #1/#2 (fixed in the wire format, not the parser): `MCP_RP_EVENT` and
+ * `MCP_RP_STATE` used to be hand-assembled as pipe-joined text (`frame|action|pressed|status`,
+ * `node|property|present|value|type`). Two of those fields carry ARBITRARY data the caller does
+ * not fully control the shape of — `value` is `JSON.stringify()` of a live game property (a
+ * String, Dictionary, or Array can legitimately contain `"|"`: a save key, a dialogue line, a
+ * tag), and `action`/`node` reach the helper from the caller's schedule/dump request (and Godot
+ * itself does not forbid `"|"` in a real node NAME either). Reproduced live against the pre-fix
+ * helper: a property `{"k|1": "v|2"}` silently TRUNCATED `value` and FABRICATED `type` out of
+ * value fragments (`ok: true`, zero findings); a forged `action: "nope|true|delivered"` flipped
+ * `delivered` to `true` for an action the helper had actually rejected as `no_such_action`,
+ * inverting the one P32/P34 signal this tool exists to report; a forged `node` path additionally
+ * suppressed the `NODE_NOT_FOUND` finding entirely. `NO_NEWLINE_RE` (csharp.ts's/visual.ts's
+ * defence against a *newline* forging a whole new marker LINE) does not cover any of this: a pipe
+ * is not a newline, and the corruption case (#1) is not an attack at all, just ordinary data.
+ * Fixed by changing what the line CARRIES, not by validating it harder at a boundary that cannot
+ * see game data: `MCP_RP_EVENT`/`MCP_RP_STATE` now each print ONE `JSON.stringify()`-encoded
+ * object per line, with `action`/`node`/`value` as JSON STRING VALUES rather than spliced into a
+ * delimited line — any `"|"`, quote, or newline inside them is escaped by the encoder, so there is
+ * no byte sequence a caller-controlled value can contain that introduces a new key or a new line.
+ * Re-verified live after the fix: the same pipe-bearing properties, the same forged `node`/
+ * `action` strings, and a `node` value containing an embedded newline plus a forged marker line
+ * all round-trip through `JSON.parse` exactly, with the newline appearing in the raw stderr bytes
+ * as the two-character escape `\n`, never a real line break. The marker PREFIX (`MCP_RP_EVENT: `,
+ * `MCP_RP_STATE: `) is unaffected, so anchoring and the multiplicity guards below are unchanged.
+ *
+ * Review round 1, MAJOR #3: replay.gd prints `MCP_RP_ERROR` when `MCP_SCHEDULE` is not a valid
+ * JSON array (including the literal JSON `null`) — and used to `return` from `_initialize()`
+ * immediately after, skipping the `MCP_DUMP` parse too — but this summariser never read that
+ * marker at all. `_root_node` is still non-null in that case, so `_process` ran to completion and
+ * printed `MCP_RP_FRAMES`/`MCP_RP_DONE` regardless: a run that replayed nothing and dumped nothing
+ * reported `ok: true` with empty `events`/`state` and zero findings. `MCP_RP_ERROR` is now read
+ * from the trusted (post-`MCP_RP_LOADED`) region — where replay.gd always prints it, since the
+ * schedule/dump parse happens after the mount — and its presence is unconditionally fatal.
+ *
+ * Review round 1, MINOR #4 (fixed in replay.gd, not here): a schedule that is valid JSON but not
+ * an array (an Object, a bare number, a bare string) used to reach `for entry in sched_json` and
+ * die on an incidental `SCRIPT ERROR` rather than a deliberate one. replay.gd now checks
+ * `typeof(sched_json) != TYPE_ARRAY` explicitly and reports it through the same `MCP_RP_ERROR`
+ * channel Major #3 wired up, so this summariser needed no separate handling — one fix covers both.
+ *
+ * Review round 1, MINOR #5 (fixed in replay.gd, not here): a schedule entry whose `frame` is `<= 0`
+ * can never fire (`_n` starts at 1) and used to be silently absorbed with zero trace in the marker
+ * stream. replay.gd now also reports it via `MCP_RP_ERROR`, so it is fatal here for the same
+ * reason Major #3 is — a schedule entry that cannot run is exactly as untrustworthy as a schedule
+ * that could not be parsed at all. (Task 2's input boundary is still expected to reject this
+ * before the helper is even spawned; this is defence in depth at the layer below it.)
+ *
  * Marker anchoring follows the same convention as visual.ts/csharp.ts: `MCP_RP_SCENE` (the
- * helper's first, unconditional line) and `MCP_RP_LOADED` each get a multiplicity guard (more than
- * one occurrence is ambiguous — positive evidence of a forged marker line, never trusted enough to
- * compute a verdict from), and once a single genuine `MCP_RP_LOADED` line is established, every
- * event/state/frame/done marker is read only from the text AT OR AFTER that line — a forged marker
- * planted earlier in the stream (e.g. via a caller-controlled value echoed into an earlier marker)
- * can never be attributed to this run's real result.
+ * helper's first, unconditional line), `MCP_RP_LOADED`, and (review round 1, MINOR #6 — brought up
+ * to the same standard as every other scalar marker here) `MCP_RP_LOADERR` each get a multiplicity
+ * guard (more than one occurrence is ambiguous — positive evidence of a forged marker line, never
+ * trusted enough to compute a verdict from), and once a single genuine `MCP_RP_LOADED` line is
+ * established, every event/state/frame/error/done marker is read only from the text AT OR AFTER
+ * that line — a forged marker planted earlier in the stream (e.g. via a caller-controlled value
+ * echoed into an earlier marker) can never be attributed to this run's real result.
  *
  * Markers are read from stderr only (replay.gd emits every one via `printerr()`, per Phase 2's
  * one-stream rule for marker/diagnostic correlation), and the run is trusted complete only when
@@ -239,35 +287,103 @@ function buildNodeNotFoundFinding(scenePath: string, nodePath: string): Finding 
   };
 }
 
-/** Parses one MCP_RP_EVENT marker value, formatted by replay.gd as
- * `frame|action|pressed|status`, where status is "delivered", "no_such_action", or
- * "action_has_no_events". */
-function parseEvent(raw: string): { event: ReplayEvent; status: string } {
-  const [frameRaw = "", action = "", pressedRaw = "", status = ""] = raw.split("|");
+/** Review round 1, MAJOR #3/MINOR #4/MINOR #5: replay.gd's one catch-all "this run could not fully
+ * honour the caller's schedule" signal — an invalid/non-array MCP_SCHEDULE, or an individual entry
+ * whose frame could never fire. Whatever `events`/`state` this run did manage to collect is real
+ * (they are still read from the trusted region), but never a COMPLETE answer to what the caller
+ * asked for, so this is unconditionally fatal rather than merged silently into a clean result. */
+function buildScheduleErrorFinding(scenePath: string, message: string): Finding {
   return {
-    event: {
-      frame: Number(frameRaw) || 0,
-      action,
-      pressed: pressedRaw === "true",
-      delivered: status === "delivered",
-    },
-    status,
+    severity: "error",
+    source: "godot",
+    message:
+      `replay.gd reported a problem with the schedule for ${scenePath}: ${message}. Any events or ` +
+      `state in this result are not a complete replay of what was requested.`,
+    file: scenePath,
+    line: null,
+    column: null,
+    code: "PARSE_FAILED",
   };
 }
 
-/** Parses one MCP_RP_STATE marker value, formatted by replay.gd as
- * `node|property|present|value|type`. P33: `value`/`type` are only meaningful when `present` is
- * `true` — the helper always prints them empty otherwise, and this parser never invents a value
- * from an empty field, reporting `null` for both instead. */
-function parseState(raw: string): StateEntry {
-  const [node = "", property = "", presentRaw = "", valueRaw = "", typeRaw = ""] = raw.split("|");
-  const present = presentRaw === "true";
+/** A MCP_RP_EVENT/MCP_RP_STATE line that does not decode as the JSON object replay.gd always
+ * prints (Critical #1/#2's fix). Should never happen from a genuine run — this is a defence-in-
+ * depth backstop, not a case any live test is expected to reach, but a parser must never crash or
+ * silently drop data it cannot make sense of. */
+function buildMalformedMarkerFinding(scenePath: string, markerName: string, raw: string): Finding {
   return {
-    node,
-    property,
-    present,
-    value: present ? valueRaw : null,
-    type: present ? typeRaw : null,
+    severity: "error",
+    source: "godot",
+    message:
+      `replay.gd printed a ${markerName} marker for ${scenePath} that did not decode as the ` +
+      `expected JSON object: ${raw}. This should never happen from a genuine run; no verdict can ` +
+      `be trusted from it.`,
+    file: scenePath,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+/** Parses one MCP_RP_EVENT marker value — a single JSON object,
+ * `{"frame":n,"action":s,"pressed":b,"status":s}`, where `status` is `"delivered"`,
+ * `"no_such_action"`, or `"action_has_no_events"` (Critical #1/#2's fix: no longer a pipe-joined
+ * line, since `action` is arbitrary caller/project data that a delimiter cannot safely carry).
+ * Returns `null` (never throws) for anything that doesn't decode as that exact shape. */
+function parseEvent(raw: string): { event: ReplayEvent; status: string } | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof obj !== "object" || obj === null) return null;
+  const o = obj as Record<string, unknown>;
+  if (
+    typeof o.frame !== "number" ||
+    typeof o.action !== "string" ||
+    typeof o.pressed !== "boolean" ||
+    typeof o.status !== "string"
+  ) {
+    return null;
+  }
+  return {
+    event: { frame: o.frame, action: o.action, pressed: o.pressed, delivered: o.status === "delivered" },
+    status: o.status,
+  };
+}
+
+/** Parses one MCP_RP_STATE marker value — a single JSON object,
+ * `{"node":s,"property":s,"present":b,"value":s|null,"type":s|null}` (Critical #1/#2's fix: no
+ * longer a pipe-joined line, since `value` is `JSON.stringify()` of arbitrary game data and
+ * `node`/`property` are caller/scene data, none of which a delimiter can safely carry). Returns
+ * `null` (never throws) for anything that doesn't decode as that exact shape. P33: `value`/`type`
+ * are only meaningful when `present` is `true` — replay.gd always prints them `null` otherwise,
+ * and this parser never invents a value when they are absent from the object. */
+function parseState(raw: string): StateEntry | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof obj !== "object" || obj === null) return null;
+  const o = obj as Record<string, unknown>;
+  if (
+    typeof o.node !== "string" ||
+    typeof o.property !== "string" ||
+    typeof o.present !== "boolean" ||
+    !(o.value === null || typeof o.value === "string") ||
+    !(o.type === null || typeof o.type === "string")
+  ) {
+    return null;
+  }
+  return {
+    node: o.node,
+    property: o.property,
+    present: o.present,
+    value: o.value as string | null,
+    type: o.type as string | null,
   };
 }
 
@@ -292,6 +408,8 @@ export function summariseReplay(result: RunResult, command: string, scenePath: s
   let ambiguous = false;
   let hasUndeliveredEvent = false;
   let hasMissingNode = false;
+  let hasScheduleError = false;
+  let hasMalformedMarker = false;
 
   if (!helperRan) {
     findings.push(buildHelperDidNotRunFinding(scenePath));
@@ -306,7 +424,12 @@ export function summariseReplay(result: RunResult, command: string, scenePath: s
     const loadErrMarker = collectMarkers(result.stderr, "MCP_RP_LOADERR:");
     const loadedMarker = collectMarkers(result.stderr, "MCP_RP_LOADED:");
 
-    if (loadErrMarker.length > 0) {
+    if (loadErrMarker.length > 1) {
+      // Review round 1, MINOR #6: brought up to the same multiplicity-guard standard as every
+      // other scalar marker here, rather than trusting loadErrMarker[0] unconditionally.
+      ambiguous = true;
+      findings.push(buildAmbiguousFinding(scenePath, "MCP_RP_LOADERR", loadErrMarker.length));
+    } else if (loadErrMarker.length === 1) {
       findings.push(buildLoadFailedFinding(scenePath, loadErrMarker[0]));
     } else if (loadedMarker.length > 1) {
       ambiguous = true;
@@ -342,17 +465,39 @@ export function summariseReplay(result: RunResult, command: string, scenePath: s
           framesRun = framesMarker.length > 0 ? Number(framesMarker[0]) || 0 : 0;
           done = doneMarker.length > 0;
 
-          events = collectMarkers(trusted, "MCP_RP_EVENT:").map((raw) => {
-            const { event, status } = parseEvent(raw);
-            if (!event.delivered) {
-              hasUndeliveredEvent = true;
-              findings.push(buildUndeliveredEventFinding(scenePath, event, status));
-            }
-            return event;
-          });
+          // Review round 1, MAJOR #3/MINOR #4/MINOR #5: replay.gd's one catch-all "could not fully
+          // honour the schedule" signal — read unconditionally, never gated behind anything else
+          // in this branch, exactly like every other marker here.
+          const scheduleErrorMarker = collectMarkers(trusted, "MCP_RP_ERROR:");
+          hasScheduleError = scheduleErrorMarker.length > 0;
+          for (const message of scheduleErrorMarker) {
+            findings.push(buildScheduleErrorFinding(scenePath, message));
+          }
 
-          state = collectMarkers(trusted, "MCP_RP_STATE:").map((raw) => {
+          events = [];
+          for (const raw of collectMarkers(trusted, "MCP_RP_EVENT:")) {
+            const parsed = parseEvent(raw);
+            if (parsed === null) {
+              hasMalformedMarker = true;
+              findings.push(buildMalformedMarkerFinding(scenePath, "MCP_RP_EVENT", raw));
+              continue;
+            }
+            events.push(parsed.event);
+            if (!parsed.event.delivered) {
+              hasUndeliveredEvent = true;
+              findings.push(buildUndeliveredEventFinding(scenePath, parsed.event, parsed.status));
+            }
+          }
+
+          state = [];
+          for (const raw of collectMarkers(trusted, "MCP_RP_STATE:")) {
             const entry = parseState(raw);
+            if (entry === null) {
+              hasMalformedMarker = true;
+              findings.push(buildMalformedMarkerFinding(scenePath, "MCP_RP_STATE", raw));
+              continue;
+            }
+            state.push(entry);
             // The <no_node> sentinel (see replay.gd's _dump_state) is replay.gd's own marker for
             // "this dump target could not be resolved" — distinct from an absent property, which
             // reports a real, existing node with present:false instead.
@@ -360,8 +505,7 @@ export function summariseReplay(result: RunResult, command: string, scenePath: s
               hasMissingNode = true;
               findings.push(buildNodeNotFoundFinding(scenePath, entry.node));
             }
-            return entry;
-          });
+          }
 
           if (!done) {
             findings.push(buildIncompleteFinding(scenePath));
@@ -386,6 +530,8 @@ export function summariseReplay(result: RunResult, command: string, scenePath: s
     done &&
     !hasUndeliveredEvent &&
     !hasMissingNode &&
+    !hasScheduleError &&
+    !hasMalformedMarker &&
     !hasEngineErrors;
 
   return {
