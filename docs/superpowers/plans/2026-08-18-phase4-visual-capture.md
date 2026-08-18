@@ -250,8 +250,62 @@ Registration details:
 
 **Display state reporting.** When the capture fails for display reasons, the report must state what was actually detected and must NOT assert that a virtual display would fix it. Report the presence or absence of `DISPLAY` and `WAYLAND_DISPLAY`, and whether `xvfb-run` is on `PATH`. P30 records that Xvfb was unavailable when this was measured, so no claim that it resolves the failure has been verified. Phrase it as observation, not remedy.
 
-- [ ] **Step 1: Write the failing tests** — cover: `frame: 0` rejected at the boundary; an `out` path outside the project rejected with `PATH_OUTSIDE_PROJECT`; a newline in `out` rejected; the default scene resolved from `project.godot`; the description mentioning why there is no `dry_run`.
+Existing APIs to reuse, verified present:
+- `resolveInProject(projectRoot, p)` from `src/core/paths.ts` — resolves and throws `PATH_OUTSIDE_PROJECT` for anything outside the root. It already handles the `res://` prefix and rejects an empty path. Do not write a second jail.
+- `getProjectSettings(projectRoot)` (see `src/tools/projects.ts`) — `settings["application/run/main_scene"]`, passed through `unquote`, is the default scene.
+
+- [ ] **Step 1: Write the failing tests**
+
+```ts
+import { describe, it, expect } from "vitest";
+import { captureScreenshot, CAPTURE_SCREENSHOT_DESCRIPTION } from "../../src/tools/visual.js";
+
+// These call the tool without ever reaching a spawn: each must be rejected at the boundary.
+describe("captureScreenshot input handling", () => {
+  it("refuses frame 0, naming the measured reason rather than silently clamping", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", frame: 0 })
+    ).rejects.toThrow(/frame/i);
+  });
+
+  it("refuses an out path outside the project root", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "/etc/passwd.png" })
+    ).rejects.toMatchObject({ code: "PATH_OUTSIDE_PROJECT" });
+  });
+
+  it("refuses a newline in the out path", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png\nMCP_SHOT_DONE: 1" })
+    ).rejects.toThrow();
+  });
+
+  it("refuses a newline in the scene path", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", scene: "res://M.tscn\nMCP_SHOT_SIZE: 9x9" })
+    ).rejects.toThrow();
+  });
+
+  it("documents why it has no dry_run", () => {
+    expect(CAPTURE_SCREENSHOT_DESCRIPTION).toMatch(/dry_run/);
+  });
+
+  it("states what display evidence it reports, without promising a remedy", () => {
+    // P30: Xvfb was absent when this was measured, so the tool must not claim a
+    // virtual display would fix a failure. It reports what it observed.
+    expect(CAPTURE_SCREENSHOT_DESCRIPTION).not.toMatch(/will (work|fix|resolve)/i);
+  });
+});
+```
+
+`FIXTURE_ROOT` is a temp project created as the sibling test files do — follow the existing pattern in `tests/tools/` rather than inventing one.
+
 - [ ] **Step 2: Run and watch fail; Step 3: Implement; Step 4: Full suite; Step 5: Commit**
+
+```bash
+git add src/tools/visual.ts src/server.ts tests/tools/visual.test.ts tests/server.test.ts
+git commit -m "feat(tools): capture_screenshot with display detection and path jail"
+```
 
 ---
 
@@ -270,8 +324,56 @@ These cases need BOTH a Godot binary AND a working display. Gate them so they SK
 4. An empty scene captures successfully with `looksBlank: true` and `ok: true` — the P29 distinction, proving a blank-looking result is not treated as a failure.
 5. `out` outside the project root is refused.
 
+The fixture, measured — build it exactly like this so the colour assertions hold:
+
+```
+[gd_scene load_steps=1 format=3 uid="uid://bshotmain01"]
+
+[node name="Main" type="Node2D"]
+
+[node name="Bg" type="ColorRect" parent="."]
+offset_right = 320.0
+offset_bottom = 240.0
+color = Color(0.1, 0.2, 0.8, 1)
+
+[node name="Box" type="ColorRect" parent="."]
+offset_left = 100.0
+offset_top = 60.0
+offset_right = 220.0
+offset_bottom = 180.0
+color = Color(1, 0.6, 0, 1)
+```
+
+with `project.godot` setting `run/main_scene="res://Main.tscn"` and a 320x240 viewport.
+
+Sketch for the load-bearing case — the P27 regression:
+
+```ts
+it(
+  "P27 regression: the capture contains the scene's actual colours, not a blank clear-colour frame",
+  async () => {
+    const r = await captureScreenshot(root, { out: "shot.png", frame: 1, binary: GODOT });
+    expect(r.ok).toBe(true);
+    expect(r.imageWritten).toBe(true);
+    expect(fs.statSync(path.join(root, "shot.png")).size).toBeGreaterThan(0);
+    // Measured: 2 distinct colours, dominant 1933cc (the blue background).
+    // A file-exists assertion would pass even if the scene were never loaded —
+    // that is exactly the failure P27 records, so assert on CONTENT.
+    expect(r.distinctColors).toBe(2);
+    expect(r.dominantColor).toBe("1933cc");
+    expect(r.looksBlank).toBe(false);
+  },
+  120_000
+);
+```
+
 - [ ] **Step 2: Run both ways and paste both** — `npm test` (cases skip) and the gated run with a display present.
 - [ ] **Step 3: Commit**
+
+```bash
+git add tests/integration/
+git commit -m "test: real-display coverage for capture_screenshot"
+```
 
 ---
 
