@@ -361,3 +361,77 @@ git commit -m "docs(tools): describe every schema field; refuse invalid C# ident
 - `expectedGaps` no longer exists in the mutate gate.
 - Every row in the debt table above is either closed by a task or marked **decision**.
 - The decision records are updated to show each debt closed, and Phase 1c leaves no new standing items.
+
+---
+
+## Task 5: set_input_action — closing the last carried scope
+
+**Added 2026-08-18, after a probe overturned the assumption that deferred it.**
+
+Phase 0+1 deferred `set_input_action` "until Godot's InputEvent serialization has been probed rather than
+guessed", recording the format as `Object(InputEventKey,"resource_local_to_scene":false,…,"keycode":65,…)`.
+That was a guess and it was wrong. The real Godot 4.7 serialization, read from a real `project.godot`, is a
+nested dictionary:
+
+```
+move_up={
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 87,
+"resource_local_to_scene": false
+}]
+}
+```
+
+Note the exact layout: the value opens on the assignment line, each nested brace opens at end-of-line, and
+continuation lines are NOT indented. Godot's own `ConfigFile` writer produces this shape, so a generator
+must reproduce it exactly or every subsequent Godot save will rewrite it and produce noisy diffs.
+
+**Files:**
+- Modify: `src/tools/project-config.ts`
+- Test: `tests/tools/project-config.test.ts`
+
+**Interfaces:**
+- Produces: `setInputAction(projectRoot, name, action: InputActionSpec | null, dryRun): Promise<WriteResult>`
+- `interface InputActionSpec { deadzone?: number; events: InputEventSpec[] }`
+- `type InputEventSpec = { class: "InputEventKey"; physical_keycode: number }`
+- Tool: `set_input_action`, and `remove_input_action` if that falls out naturally rather than being forced
+
+**Scope, deliberately narrow.** Support `InputEventKey` by `physical_keycode`, plus `deadzone`, defaulting
+to `0.5` as Godot does. Any other event class — `InputEventJoypadButton`, `InputEventMouseButton`,
+`InputEventJoypadMotion` — is REFUSED with `PARSE_FAILED` naming the class and saying it is not yet
+supported. Reading those actions must keep working; only writing them is refused. Guessing at a class whose
+field set has not been observed is exactly what deferred this tool in the first place.
+
+- [ ] **Step 1: Write the failing tests**
+
+Cover: creating a new action in a project that has an `[input]` section; creating one in a project that has
+none; replacing an existing action; removing an action by passing null; refusing an unsupported event class;
+`dry_run` writing nothing; and — the important one — that a written action round-trips byte-identically
+through `parseSceneFile`/`serializeSceneFile`, and that `list_input_actions` reads back what was written.
+
+Assert the exact emitted text for at least one action, matching the layout above character for character.
+
+- [ ] **Step 2: Run and watch fail**
+
+Run: `npx vitest run tests/tools/project-config.test.ts`
+
+- [ ] **Step 3: Implement**
+
+Generate the value text exactly as Godot writes it. Use the existing `setEntry` with the project.godot
+insertion policy already established in Task 2 — do not add a second placement path.
+
+- [ ] **Step 4: Verify against the real corpus fixture**
+
+`tests/fixtures/scenes/project.godot.txt` contains real input actions. Assert that parsing it and
+re-serializing after writing a NEW action leaves the pre-existing actions byte-identical.
+
+- [ ] **Step 5: Full suite and commit**
+
+Run: `npm test`; both gates green and unmodified.
+
+```bash
+git add src tests
+git commit -m "feat(project): set_input_action, on the real serialization rather than a guess"
+```
