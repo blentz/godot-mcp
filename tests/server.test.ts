@@ -44,6 +44,7 @@ const EXPECTED_TOOLS = [
   "reparent_node",
   "build_csharp",
   "build_godot_artifacts",
+  "run_tests",
 ];
 
 /**
