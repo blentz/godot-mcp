@@ -44,6 +44,75 @@ function expectNoUnexplainedLoss(before: string, after: string, allowedToVanish:
   expect(unexplained).toEqual([]);
 }
 
+/**
+ * Every attribute present in a heading before a mutation must still be present after it, with
+ * a byte-identical value — except attributes the mutation is expected to change. A heading that
+ * loses or truncates an attribute is corruption, even when the result still round-trips: a
+ * mangled heading is still a heading line the parser echoes verbatim, so `expectStableOutput`
+ * cannot see this, and `expectNoUnexplainedLoss` cannot either once `/^\[node /` etc. are
+ * allowed to vanish wholesale to accommodate a legitimately renamed heading. This is what
+ * actually distinguishes a correctly-renamed heading from a corrupted one: it re-parses both
+ * texts (so the check tracks whatever the parser actually understands, not a regex over the
+ * line) and compares `attrs` key-by-key.
+ *
+ * Pairing is POSITIONAL — block i of `before` against block i of `after` — which is only valid
+ * for mutations that do not add, remove, or reorder blocks. Rename qualifies: `renameNode` only
+ * calls `setAttr` on existing blocks. Reparent does NOT (it splices a subtree to a new position
+ * in the file), so the reparent test uses `expectHeadingAttrsPreservedUnordered` instead.
+ */
+function expectHeadingAttrsPreserved(before: string, after: string, changeableAttrs: string[]): void {
+  const beforeBlocks = parseSceneFile(before);
+  const afterBlocks = parseSceneFile(after);
+  expect(afterBlocks.length).toBe(beforeBlocks.length);
+  for (let i = 0; i < beforeBlocks.length; i++) {
+    const b = beforeBlocks[i];
+    const a = afterBlocks[i];
+    expect(a.type).toBe(b.type);
+    const beforeKeys = Object.keys(b.attrs).sort();
+    const afterKeys = Object.keys(a.attrs).sort();
+    expect(afterKeys).toEqual(beforeKeys);
+    for (const key of beforeKeys) {
+      if (changeableAttrs.includes(key)) continue;
+      expect(a.attrs[key]).toBe(b.attrs[key]);
+    }
+  }
+}
+
+/**
+ * Same property as `expectHeadingAttrsPreserved`, for mutations (reparent) that move a block's
+ * position in the file so positional pairing does not apply.
+ *
+ * Pairing strategy: for each block, build a signature from its `type` plus its sorted
+ * non-changeable `key=value` attribute pairs, and assert the before/after MULTISET of
+ * signatures (grouping identical signatures, counting duplicates) is identical. This is
+ * strictly weaker than pairing by a stable per-node identity: if two blocks of the same type
+ * already share an identical non-changeable-attribute signature before the mutation (e.g. two
+ * bare `[node name="X" type="Node2D" parent="."]` headings with no other attributes), a
+ * corruption of one that happens to produce a value already present on the other would not be
+ * caught. None of the corpus fixtures have two blocks of the same type with an identical
+ * non-changeable attribute set, so this check is exact in practice against this corpus, but the
+ * limitation is real and is why `expectHeadingAttrsPreserved` (exact positional pairing) is
+ * used instead everywhere a mutation does not move blocks.
+ */
+function expectHeadingAttrsPreservedUnordered(
+  before: string,
+  after: string,
+  changeableAttrs: string[]
+): void {
+  const signatures = (text: string): string[] => {
+    const sigs: string[] = [];
+    for (const b of parseSceneFile(text)) {
+      if (b.type === null) continue;
+      const keys = Object.keys(b.attrs)
+        .filter((k) => !changeableAttrs.includes(k))
+        .sort();
+      sigs.push(`${b.type}|${keys.map((k) => `${k}=${b.attrs[k]}`).join("&")}`);
+    }
+    return sigs.sort();
+  };
+  expect(signatures(after)).toEqual(signatures(before));
+}
+
 describe("mutate gate: every fixture survives every mutation", () => {
   it("covers the whole corpus", () => {
     // Corrected floor: sceneFiles filters to .tscn only, of which the corpus holds 12
@@ -87,6 +156,11 @@ describe("mutate gate: every fixture survives every mutation", () => {
       expectStableOutput(out);
       // A renamed node's own heading and any line naming its path legitimately change.
       expectNoUnexplainedLoss(original, out, [/^\[node /, /^\[connection /, /^\[editable /, /NodePath\(/]);
+      // The line-level check above permits whole `[node `/`[connection `/`[editable ` headings
+      // to vanish to accommodate a legitimate rename — which also hides a corrupted heading
+      // behind the same allowance. This is the check that actually distinguishes the two: every
+      // attribute other than name/parent/from/to/path must survive byte-identical.
+      expectHeadingAttrsPreserved(original, out, ["name", "parent", "from", "to", "path"]);
       expect(() => buildNodeTree(parseSceneFile(out))).not.toThrow();
     });
 
@@ -121,7 +195,51 @@ describe("mutate gate: every fixture survives every mutation", () => {
       const out = serializeSceneFile(blocks);
       expectStableOutput(out);
       expectNoUnexplainedLoss(original, out, [/^\[node /, /^\[connection /, /^\[editable /, /NodePath\(/]);
+      // Reparent moves the leaf's block(s) elsewhere in the file, so positional pairing does
+      // not apply — see the doc comment on expectHeadingAttrsPreservedUnordered.
+      expectHeadingAttrsPreservedUnordered(original, out, ["name", "parent", "from", "to", "path"]);
       expect(() => buildNodeTree(parseSceneFile(out))).not.toThrow();
     });
   }
+});
+
+/**
+ * Direct regression test for the Phase 0+1 Critical: `setAttr` used to regenerate a block's
+ * whole heading from the parsed `attrs` map instead of splicing into the verbatim source line,
+ * which truncated `groups=["ui", "hud"]` to `groups=["ui",` and silently deleted a connection's
+ * `binds` entirely. Pins the exact historical failure with literal expected strings, independent
+ * of the corpus and of the generic `expectHeadingAttrsPreserved` property above.
+ */
+describe("mutate gate: regression — rename must not touch unrelated heading attributes", () => {
+  it("preserves groups= and binds= verbatim when renaming the node that owns them", () => {
+    const original = [
+      '[gd_scene load_steps=1 format=3]',
+      "",
+      '[node name="Root" type="Node2D"]',
+      "",
+      '[node name="Btn" type="Button" parent="." groups=["ui", "hud"]]',
+      "",
+      '[connection signal="pressed" from="Btn" to="." method="_on_p" binds= [1, "two"]]',
+      "",
+    ].join("\n");
+
+    const blocks = parseSceneFile(original);
+    renameNode(blocks, "Btn", "Button2");
+    const out = serializeSceneFile(blocks);
+
+    expectStableOutput(out);
+
+    const expected = [
+      '[gd_scene load_steps=1 format=3]',
+      "",
+      '[node name="Root" type="Node2D"]',
+      "",
+      '[node name="Button2" type="Button" parent="." groups=["ui", "hud"]]',
+      "",
+      '[connection signal="pressed" from="Button2" to="." method="_on_p" binds= [1, "two"]]',
+      "",
+    ].join("\n");
+
+    expect(out).toBe(expected);
+  });
 });
