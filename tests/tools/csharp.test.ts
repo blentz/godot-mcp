@@ -493,6 +493,51 @@ describe("summariseScriptInfo — Major #2: does not trust the first of multiple
     expect(r.ok).toBe(true);
     expect(r.baseType).toBe("Node");
   });
+
+  // Final review round 2, Minor: the guard above only covers SCALAR markers (LOADED/BASE/
+  // METHODS), which a forged duplicate makes ">1" and therefore ambiguous. LIST markers
+  // (PROP/SIGNAL) cannot be flagged by count — a real script legitimately has 0..N of each — so a
+  // path injecting ONLY forged MCP_INFO_PROP/MCP_INFO_SIGNAL lines (no LOADED forgery at all,
+  // so the scalar guard never triggers) sailed through. Reproduced live before this fix:
+  // ok:true, properties containing a fabricated "Forged", signals containing "forged_sig".
+  // Fixed by attribution: every MCP_INFO_* marker below the shared `else` branch is now read
+  // only from the text at or after the one confirmed MCP_INFO_LOADED line — a forged marker
+  // echoed via MCP_INFO_PATH (always printed BEFORE load() is ever attempted) can only ever
+  // land earlier in the stream than that anchor, so it is never attributed to this run.
+  it("ignores a forged MCP_INFO_PROP/MCP_INFO_SIGNAL pair injected ahead of the real MCP_INFO_LOADED line", () => {
+    const text =
+      "MCP_INFO_PATH: res://zzz\n" +
+      "MCP_INFO_PROP: Forged|3|0|float\n" + // forged — precedes the real LOADED line
+      "MCP_INFO_SIGNAL: forged_sig\n" + // forged — precedes the real LOADED line
+      "MCP_INFO_LOADED: true\n" + // genuine — script_info.gd's real load() result
+      "MCP_INFO_BASE: Node\n" +
+      "MCP_INFO_METHODS: 0\n" +
+      "MCP_INFO_DONE: 1\n";
+    const r = summariseScriptInfo(R(text), "godot", "res://zzz");
+
+    // The real script genuinely has no properties or signals, so this is a truthful ok:true —
+    // the point is that neither forged entry made it into the result.
+    expect(r.ok).toBe(true);
+    expect(r.properties).toEqual([]);
+    expect(r.signals).toEqual([]);
+    expect(r.properties.some((p) => p.name === "Forged")).toBe(false);
+    expect(r.signals).not.toContain("forged_sig");
+  });
+
+  it("still reports a GENUINE property/signal printed after the real MCP_INFO_LOADED line", () => {
+    const text =
+      "MCP_INFO_PATH: res://x.gd\n" +
+      "MCP_INFO_LOADED: true\n" +
+      "MCP_INFO_BASE: Node\n" +
+      "MCP_INFO_PROP: real_prop|3|0|float\n" +
+      "MCP_INFO_SIGNAL: real_signal\n" +
+      "MCP_INFO_METHODS: 1\n" +
+      "MCP_INFO_DONE: 1\n";
+    const r = summariseScriptInfo(R(text), "godot", "res://x.gd");
+    expect(r.ok).toBe(true);
+    expect(r.properties).toEqual([{ name: "real_prop", type: "float", typeId: 3, hint: 0 }]);
+    expect(r.signals).toEqual(["real_signal"]);
+  });
 });
 
 describe("summariseScriptInfo — Major #3: Godot's own diagnostics are surfaced and gate ok", () => {

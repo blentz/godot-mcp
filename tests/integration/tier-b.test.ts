@@ -494,6 +494,32 @@ d("Tier B — validate_node_property and csharp_script_info against a real Godot
     },
     30_000
   );
+
+  it(
+    "FINAL REVIEW round 2 — a script path forging ONLY list markers (PROP/SIGNAL) cannot inject a fabricated property or signal",
+    async () => {
+      // Distinct from the MAJOR #2 case above: no MCP_INFO_LOADED forgery at all, so the scalar
+      // ambiguity guard never fires — this exercises the attribution fix (markers are only read
+      // from the text at/after the genuine MCP_INFO_LOADED line) on its own. Before that fix,
+      // this reproduced live as ok:true with a fabricated "Forged" property and "forged_sig"
+      // signal merged into the real script's genuinely empty lists.
+      const root = freshProject("script-info-list-injection");
+      writeProjectGodot(root);
+      const forgedName = "zzz\nMCP_INFO_PROP: Forged|3|0|float\nMCP_INFO_SIGNAL: forged_sig\nreal.gd";
+      fs.writeFileSync(path.join(root, forgedName), "extends Node\n");
+
+      const report = await getScriptInfo(root, forgedName, { binary: GODOT, timeoutMs: 30_000 });
+
+      // The real script genuinely has no properties or signals, so ok:true here is truthful —
+      // the point is that neither forged entry is present.
+      expect(report.ok).toBe(true);
+      expect(report.properties).toEqual([]);
+      expect(report.signals).toEqual([]);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
 });
 
 /**

@@ -317,10 +317,25 @@ export function summariseScriptInfo(result: RunResult, command: string, scriptPa
         : buildHelperIncompleteBeforeLoadFinding(scriptPath) // PATH printed, LOADED never was.
     );
   } else {
+    // Final review round 2, Minor: a newline-injected `script` value is echoed by the VERY FIRST
+    // printerr() call (MCP_INFO_PATH), before load() is ever attempted — so any forged marker
+    // line from that vector can only ever land BEFORE the genuine MCP_INFO_LOADED line (printed
+    // only after load() returns). The ambiguity guard above catches a forged SCALAR marker
+    // (LOADED/BASE/METHODS) duplicated ahead of the real one, but a forged LIST marker
+    // (PROP/SIGNAL) cannot be flagged by count alone — a real script legitimately has 0..N of
+    // each. Reproduced live: a path injecting only MCP_INFO_PROP/MCP_INFO_SIGNAL (no LOADED
+    // forgery, so the scalar guard above never triggers) merged a fabricated property and signal
+    // into the real, empty lists and reported ok:true. Fixed by attribution, not counting: every
+    // marker below is read only from the text at or after the one confirmed-unambiguous
+    // MCP_INFO_LOADED line — the parser never trusts a marker it cannot place after a genuine
+    // load(), matching the review's "should not silently merge markers it cannot attribute".
+    const loadedLineMatch = /^MCP_INFO_LOADED:.*$/m.exec(result.stderr);
+    const trusted = loadedLineMatch ? result.stderr.slice(loadedLineMatch.index) : result.stderr;
+
     // A marker is present the moment scr != null (script_info.gd always prints it right after a
     // successful load), so its value — possibly the empty string — is authoritative here.
-    const baseMarker = collectMarkers(result.stderr, "MCP_INFO_BASE:");
-    const methodsMarkerAll = collectMarkers(result.stderr, "MCP_INFO_METHODS:");
+    const baseMarker = collectMarkers(trusted, "MCP_INFO_BASE:");
+    const methodsMarkerAll = collectMarkers(trusted, "MCP_INFO_METHODS:");
 
     if (baseMarker.length > 1 || methodsMarkerAll.length > 1) {
       ambiguous = true;
@@ -333,10 +348,10 @@ export function summariseScriptInfo(result: RunResult, command: string, scriptPa
       );
     } else {
       baseType = baseMarker.length > 0 ? baseMarker[0] : null;
-      properties = collectMarkers(result.stderr, "MCP_INFO_PROP:").map(parseProperty);
-      signals = collectMarkers(result.stderr, "MCP_INFO_SIGNAL:");
+      properties = collectMarkers(trusted, "MCP_INFO_PROP:").map(parseProperty);
+      signals = collectMarkers(trusted, "MCP_INFO_SIGNAL:");
       methodCount = methodsMarkerAll.length > 0 ? Number(methodsMarkerAll[0]) || 0 : 0;
-      done = collectMarkers(result.stderr, "MCP_INFO_DONE:").length > 0;
+      done = collectMarkers(trusted, "MCP_INFO_DONE:").length > 0;
 
       // For C#, an empty base type on a script that DID load is exactly the P24 signature of an
       // unbuilt assembly. For GDScript this stays trivially true per the ruling — the field means
@@ -765,7 +780,10 @@ export const VALIDATE_NODE_PROPERTY_DESCRIPTION =
     "not exist on a node that WAS found is a successful answer (ok: true, exists: false), not a " +
     "failure. When the property is absent, `suggestions` lists near-name matches (e.g. a " +
     '"positon" typo suggesting "position") scored by string similarity, case-insensitively, so a ' +
-    'lowercase guess like "speed" still matches a PascalCase C# export "Speed".';
+    'lowercase guess like "speed" still matches a PascalCase C# export "Speed". Fail-safe: an ' +
+    "unrelated engine error printed anywhere during the run also sets ok: false, even when every " +
+    "other field above is populated and correct — check `findings` for why before trusting ok " +
+    "alone.";
 
 /** Exported as a constant so its wording is directly testable rather than only reachable through
  * a live MCP client. */
@@ -777,7 +795,10 @@ export const CSHARP_SCRIPT_INFO_DESCRIPTION =
     "NOT_MONO_BINARY. With no built C# assembly, load() on a `.cs` script succeeds but reports an " +
     "empty base type and empty everything else, indistinguishable at face value from a script " +
     "with genuinely no exports (P24) — this tool detects that case and reports it as an " +
-    "ASSEMBLY_NOT_BUILT finding (ok: false, assemblyBuilt: false) rather than as an empty script.";
+    "ASSEMBLY_NOT_BUILT finding (ok: false, assemblyBuilt: false) rather than as an empty script. " +
+    "Fail-safe: an unrelated engine error printed anywhere during the run also sets ok: false, " +
+    "even when baseType/properties/signals/methodCount are all populated and correct — check " +
+    "`findings` for why before trusting ok alone.";
 
 export function registerCsharpTools(server: McpServer): void {
   server.registerTool(
