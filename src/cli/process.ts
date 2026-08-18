@@ -15,6 +15,14 @@ export interface ProcessHandle {
   kill(): void;
   readonly running: boolean;
   output(): { stdout: string; stderr: string };
+  /** Exit code once the child has terminated, null while it is still running OR when it was ended
+   * by a signal rather than exiting on its own. Recorded here because without it a caller
+   * inspecting a finished background run has no way to tell a clean exit from a SIGKILL — which is
+   * exactly how get_debug_output came to report a process it had just killed as a successful run. */
+  readonly exitCode: number | null;
+  /** The signal that terminated the child (e.g. "SIGKILL"), or null if it exited normally or is
+   * still running. Together with exitCode this is the whole terminal status. */
+  readonly signal: NodeJS.Signals | null;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -35,6 +43,74 @@ function killProcessGroup(pid: number): void {
   }
 }
 
+/**
+ * Every process group this module has spawned and not yet reaped.
+ *
+ * `detached: true` was introduced so a timeout could kill a whole group; what it ALSO changed —
+ * and what went unaudited — is that the child no longer shares the server's process group, so a
+ * Ctrl-C in the terminal running the server no longer reaches it. Before, the terminal's SIGINT
+ * went to the whole foreground group and took Godot with it; after, Godot survives its parent as
+ * an orphan. Nothing in src/ handled SIGINT or SIGTERM, so there was no other backstop. This
+ * registry plus the hooks below restore the property that killing the server kills what it started.
+ */
+/* The registry is keyed off globalThis rather than module scope on purpose: what it protects is a
+ * property of the PROCESS ("nothing this process started outlives it"), and a module-scoped copy
+ * would be duplicated by every fresh module graph — which is not merely theoretical, it is what
+ * the run.test.ts suite does with vi.resetModules() on every case, and each duplicate would attach
+ * its own signal listeners while tracking only its own children. */
+const REGISTRY = Symbol.for("godot-mcp.process.liveGroups");
+const HOOKS = Symbol.for("godot-mcp.process.hooksInstalled");
+type Registry = { [REGISTRY]?: Set<number>; [HOOKS]?: boolean };
+const g = globalThis as Registry;
+
+const liveGroups: Set<number> = (g[REGISTRY] ??= new Set<number>());
+
+function forget(pid: number | undefined): void {
+  if (pid !== undefined) liveGroups.delete(pid);
+}
+
+function remember(pid: number | undefined): void {
+  if (pid !== undefined) liveGroups.add(pid);
+}
+
+/** SIGKILLs every process group this module still has outstanding. Safe to call repeatedly and
+ * safe to call from a signal or `exit` handler: `process.kill` is synchronous. Exported so a host
+ * embedding this server can drain it deliberately, and so tests can assert on it. */
+export function killAllTrackedProcesses(): void {
+  for (const pid of [...liveGroups]) {
+    liveGroups.delete(pid);
+    killProcessGroup(pid);
+  }
+}
+
+/**
+ * Installs the shutdown hooks, once. Called lazily from the spawn helpers rather than at import
+ * time so merely importing this module never changes a host program's signal semantics.
+ *
+ * The signal handlers kill the tracked groups and then re-raise the original signal at self after
+ * removing themselves, rather than calling process.exit with a made-up code: that keeps Node's
+ * default termination semantics (correct wait status for whoever is watching the server) intact
+ * instead of replacing them.
+ */
+function installShutdownHooks(): void {
+  if (g[HOOKS] === true) return;
+  g[HOOKS] = true;
+
+  const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const sig of signals) {
+    const handler = (): void => {
+      killAllTrackedProcesses();
+      process.removeListener(sig, handler);
+      process.kill(process.pid, sig);
+    };
+    process.on(sig, handler);
+  }
+
+  // Covers the paths no signal reaches: an unhandled rejection, an explicit process.exit, or the
+  // event loop simply emptying while a detached background run is still live.
+  process.on("exit", killAllTrackedProcesses);
+}
+
 export async function runProcess(
   cmd: string,
   args: string[],
@@ -48,16 +124,29 @@ export async function runProcess(
     // grandchild it spawns (e.g. Godot execing zenity for OS::alert()) lives in that same group
     // and can be killed along with it via killProcessGroup, instead of surviving as an orphan that
     // holds the inherited stdio pipes open forever.
+    installShutdownHooks();
     const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env ?? process.env, detached: true });
+    remember(child.pid);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let settled = false;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    /** The one place this function ends a run. Group-kill, not child-kill, and on EVERY terminal
+     * path rather than only the timeout: `detached` put the child in its own group precisely so
+     * the group could be reaped, but reaping it only on timeout meant a grandchild that outlives
+     * its parent leaked forever on the ordinary success path. Verified before this change:
+     * `( sleep 3; echo LATE ) & echo EARLY; exit 0` resolved with "EARLY\n" and left the sleeper
+     * running with no one left to kill it. */
+    const reap = (): void => {
+      forget(child.pid);
       if (child.pid !== undefined) killProcessGroup(child.pid);
       else child.kill("SIGKILL");
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      reap();
     }, timeoutMs);
 
     child.stdout?.on("data", (d) => (stdout += String(d)));
@@ -67,6 +156,7 @@ export async function runProcess(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      reap();
       reject(
         new GodotMcpError(
           "FILE_NOT_FOUND",
@@ -79,11 +169,13 @@ export async function runProcess(
     // terminated; `close` additionally waits for every inherited stdio stream to close, which a
     // surviving grandchild (still holding those pipes open) can prevent indefinitely. A short
     // grace window after `exit` lets any stdio data still in flight land before we read it, so a
-    // fast writer isn't truncated.
+    // fast writer isn't truncated. The group is reaped immediately on `exit` — anything already
+    // written into the pipes stays readable, but nothing new can be spawned or leaked.
     child.on("exit", (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      reap();
       setTimeout(() => {
         resolve({ stdout, stderr, exitCode: code, timedOut, durationMs: Date.now() - started });
       }, STDIO_GRACE_MS);
@@ -99,27 +191,48 @@ export function startProcess(
   // Same reasoning as runProcess: detached so the child leads its own process group and any
   // grandchild it spawns (e.g. a backgrounded run_project hitting the same OS::alert() -> zenity
   // path) can be reaped along with it on kill(), rather than surviving as an orphan.
+  installShutdownHooks();
   const child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env ?? process.env, detached: true });
+  remember(child.pid);
   let stdout = "";
   let stderr = "";
   let running = true;
+  let exitCode: number | null = null;
+  let signal: NodeJS.Signals | null = null;
 
   child.stdout?.on("data", (d) => (stdout += String(d)));
   child.stderr?.on("data", (d) => (stderr += String(d)));
   // `exit`, not `close`, for the same reason as runProcess: a surviving grandchild holding the
-  // inherited stdio pipes open would otherwise keep `running` stuck at true forever.
-  child.on("exit", () => (running = false));
-  child.on("error", () => (running = false));
+  // inherited stdio pipes open would otherwise keep `running` stuck at true forever. The terminal
+  // status is recorded here rather than discarded — a handle that knows only "not running" cannot
+  // tell its caller whether the run finished or was killed.
+  child.on("exit", (code, sig) => {
+    running = false;
+    exitCode = code;
+    signal = sig;
+    forget(child.pid);
+  });
+  child.on("error", () => {
+    running = false;
+    forget(child.pid);
+  });
 
   return {
     pid: child.pid ?? null,
     kill: () => {
       if (!running) return;
+      forget(child.pid);
       if (child.pid !== undefined) killProcessGroup(child.pid);
       else child.kill("SIGKILL");
     },
     get running() {
       return running;
+    },
+    get exitCode() {
+      return exitCode;
+    },
+    get signal() {
+      return signal;
     },
     output: () => ({ stdout, stderr }),
   };

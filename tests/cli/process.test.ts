@@ -1,6 +1,6 @@
 // tests/cli/process.test.ts
 import { describe, it, expect } from "vitest";
-import { runProcess, startProcess } from "../../src/cli/process.js";
+import { runProcess, startProcess, killAllTrackedProcesses } from "../../src/cli/process.js";
 
 describe("runProcess", () => {
   it("captures stdout and stderr separately", async () => {
@@ -70,6 +70,24 @@ describe("runProcess", () => {
     expect(r.exitCode).toBe(0);
     expect(r.timedOut).toBe(false);
   });
+
+  // The timeout path was the ONLY path that group-killed, so a grandchild that outlived its parent
+  // on the ordinary success path leaked forever with nobody left holding its pgid. Measured before
+  // the fix: this exact shape resolved with "EARLY\n" and left the background sleeper running.
+  it("kills the whole process group on a normal exit too, not just on timeout", async () => {
+    const marker = `mcp-orphan-ok-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const r = await runProcess(
+      "bash",
+      ["-c", `(exec -a ${marker}-bg sleep 30) & echo EARLY; exit 0`],
+      { timeoutMs: 10_000 }
+    );
+    expect(r.timedOut).toBe(false);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain("EARLY");
+    await new Promise((res) => setTimeout(res, 500));
+    const survivors = await runProcess("sh", ["-c", `pgrep -f "^${marker}-" | wc -l`], { timeoutMs: 5000 });
+    expect(survivors.stdout.trim()).toBe("0");
+  });
 });
 
 describe("startProcess", () => {
@@ -87,5 +105,49 @@ describe("startProcess", () => {
     const h = startProcess("sh", ["-c", "exit 0"], {});
     await new Promise((r) => setTimeout(r, 300));
     expect(() => h.kill()).not.toThrow();
+  });
+
+  // A handle that knows only "not running" cannot tell its caller whether the process finished or
+  // was killed — which is how get_debug_output came to report a SIGKILLed run as a success.
+  it("records the exit code of a process that exited on its own", async () => {
+    const h = startProcess("sh", ["-c", "exit 7"], {});
+    await new Promise((r) => setTimeout(r, 300));
+    expect(h.running).toBe(false);
+    expect(h.exitCode).toBe(7);
+    expect(h.signal).toBe(null);
+  });
+
+  it("records the signal, and no exit code, for a process that was killed", async () => {
+    const h = startProcess("sh", ["-c", "sleep 30"], {});
+    await new Promise((r) => setTimeout(r, 300));
+    h.kill();
+    await new Promise((r) => setTimeout(r, 400));
+    expect(h.running).toBe(false);
+    expect(h.exitCode).toBe(null);
+    expect(h.signal).toBe("SIGKILL");
+  });
+
+  it("exposes exitCode/signal as null while the process is still running", async () => {
+    const h = startProcess("sh", ["-c", "sleep 30"], {});
+    await new Promise((r) => setTimeout(r, 300));
+    expect(h.running).toBe(true);
+    expect(h.exitCode).toBe(null);
+    expect(h.signal).toBe(null);
+    h.kill();
+  });
+
+  // `detached: true` took background children out of the server's process group, so a Ctrl-C in
+  // the terminal no longer reached them and there was no SIGINT/SIGTERM handler anywhere in src/
+  // to make up for it. killAllTrackedProcesses is what the shutdown hooks call.
+  it("killAllTrackedProcesses reaps a live background group", async () => {
+    const marker = `mcp-shutdown-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const h = startProcess("bash", ["-c", `exec -a ${marker}-fg sleep 30`], {});
+    await new Promise((r) => setTimeout(r, 400));
+    expect(h.running).toBe(true);
+    killAllTrackedProcesses();
+    await new Promise((r) => setTimeout(r, 500));
+    expect(h.running).toBe(false);
+    const survivors = await runProcess("sh", ["-c", `pgrep -f "^${marker}-" | wc -l`], { timeoutMs: 5000 });
+    expect(survivors.stdout.trim()).toBe("0");
   });
 });
