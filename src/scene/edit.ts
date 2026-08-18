@@ -125,3 +125,59 @@ export function renameNode(blocks: SceneBlock[], nodePath: string, newName: stri
   setAttr(blocks[target.blockIndex], "name", newName);
   return newPath;
 }
+
+export function reparentNode(blocks: SceneBlock[], nodePath: string, newParentPath: string): string {
+  const tree = buildNodeTree(blocks);
+
+  const target = findNode(tree, nodePath);
+  if (!target) throw new GodotMcpError("NODE_NOT_FOUND", `No node at "${nodePath}".`);
+  if (target.parent === null) {
+    throw new GodotMcpError("NODE_NOT_FOUND", "Cannot reparent the scene root; it has no parent.");
+  }
+
+  const destination = findNode(tree, newParentPath);
+  if (!destination) throw new GodotMcpError("NODE_NOT_FOUND", `No node at "${newParentPath}".`);
+
+  if (matchesPath(newParentPath, nodePath)) {
+    throw new GodotMcpError(
+      "NODE_NOT_FOUND",
+      `Cannot move "${nodePath}" into itself or one of its own descendants.`
+    );
+  }
+
+  if (childrenOf(tree, newParentPath).some((n) => n.name === target.name)) {
+    throw new GodotMcpError(
+      "NODE_NOT_FOUND",
+      `"${newParentPath}" already has a child named "${target.name}".`
+    );
+  }
+
+  const newPath = joinNodePath(newParentPath, target.name);
+
+  // Lift the subtree out, preserving document order within it.
+  const subtreeIndices = [target.blockIndex, ...descendantsOf(tree, nodePath).map((n) => n.blockIndex)].sort(
+    (a, b) => a - b
+  );
+  const subtree = subtreeIndices.map((i) => blocks[i]);
+  for (const i of [...subtreeIndices].reverse()) blocks.splice(i, 1);
+
+  // Descendant parent attrs and every outside reference move with it.
+  rewriteNodeReferences(subtree, nodePath, newPath);
+  rewriteNodeReferences(blocks, nodePath, newPath);
+  setAttr(subtree[0], "parent", newParentPath);
+
+  // Re-insert after the destination's own subtree so parents precede children.
+  const after = buildNodeTree(blocks);
+  const destinationNow = findNode(after, newParentPath)!;
+  const destinationSubtree = [
+    destinationNow.blockIndex,
+    ...descendantsOf(after, newParentPath).map((n) => n.blockIndex),
+  ];
+  const insertAt = Math.max(...destinationSubtree) + 1;
+
+  const previous = blocks[insertAt - 1];
+  if (previous && previous.trailing.at(-1) !== "") previous.trailing.push("");
+  blocks.splice(insertAt, 0, ...subtree);
+
+  return newPath;
+}

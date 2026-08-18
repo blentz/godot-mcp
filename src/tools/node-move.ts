@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readSceneFile, writeSceneFile } from "../scene/io.js";
-import { renameNode } from "../scene/edit.js";
+import { renameNode, reparentNode } from "../scene/edit.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
 export function registerNodeMoveTools(server: McpServer): void {
@@ -24,6 +24,35 @@ export function registerNodeMoveTools(server: McpServer): void {
         const root = requireProjectRoot(project);
         const blocks = await readSceneFile(root, scene);
         const newPath = renameNode(blocks, node, new_name);
+        const result = await writeSceneFile(root, scene, blocks, dry_run);
+        return ok({ ...result, node: newPath });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "reparent_node",
+    {
+      description:
+        "Move a node and its whole subtree under a different parent, rewriting descendant paths, signal " +
+        'connections, and NodePath("…") properties, and reordering the file so parents precede children. ' +
+        "Refuses to move the scene root, to move a node into its own descendant, or to collide with an " +
+        "existing sibling name.",
+      inputSchema: {
+        scene: z.string(),
+        node: z.string(),
+        new_parent: z.string().describe('Destination parent path; "." is the scene root.'),
+        project: z.string().optional(),
+        dry_run: z.boolean().default(false),
+      },
+    },
+    async ({ scene, node, new_parent, project, dry_run }) => {
+      try {
+        const root = requireProjectRoot(project);
+        const blocks = await readSceneFile(root, scene);
+        const newPath = reparentNode(blocks, node, new_parent);
         const result = await writeSceneFile(root, scene, blocks, dry_run);
         return ok({ ...result, node: newPath });
       } catch (e) {
