@@ -14,28 +14,50 @@ export interface TestReport {
   buildFindings: Finding[];
   durationMs: number;
   command: string;
+  /** True when the run was killed at its timeout rather than finishing. Present for the same
+   * reason `BuildReport.timedOut` is: without it, `{ok:false, ranTests:false, results:null,
+   * buildFindings:[]}` is byte-identical for "we waited five minutes and gave up" and "the build
+   * failed and nothing parsed" — two situations calling for completely different next actions. */
+  timedOut?: boolean;
+}
+
+/**
+ * `dotnet test` output from BOTH streams. Same reasoning as build.ts (capability matrix P22):
+ * measured on .NET 10.0.110 the diagnostics all arrive on stdout, but host-level failures reach
+ * stderr, and reading one stream because it carried everything in testing is the assumption P16
+ * punished.
+ */
+function bothStreams(result: RunResult): string {
+  return result.stderr === "" ? result.stdout : `${result.stdout}\n${result.stderr}`;
 }
 
 /**
  * Pure function that decides if a test run was successful based on exit code and parsed output.
- * Distinguishes between two failure modes:
- * 1. Build failed: parseDotnetTestOutput returns null, MSBuild diagnostics present, ranTests = false
- * 2. Tests failed: parseDotnetTestOutput returns TestResults with failed > 0, ranTests = true
+ * Distinguishes between three outcomes:
+ * 1. Timed out: nothing is known — `timedOut` says so rather than leaving it indistinguishable
+ *    from a build failure that parsed nothing.
+ * 2. Build failed: parseDotnetTestOutput returns null, MSBuild diagnostics present, ranTests = false
+ * 3. Tests failed: parseDotnetTestOutput returns TestResults with failed > 0, ranTests = true
  */
 export function summariseTestRun(result: RunResult, command: string): TestReport {
+  const text = bothStreams(result);
+
   if (result.timedOut) {
     return {
       ok: false,
       ranTests: false,
       results: null,
-      buildFindings: [],
+      // Whatever MSBuild had already printed before the kill is real; keep it, for the same
+      // reason summariseBuild does.
+      buildFindings: parseMsbuildDiagnostics(text),
       durationMs: result.durationMs,
       command,
+      timedOut: true,
     };
   }
 
   // Try to parse test output
-  const testResults = parseDotnetTestOutput(result.stdout);
+  const testResults = parseDotnetTestOutput(text);
 
   // If we got test results, tests ran
   if (testResults !== null) {
@@ -47,11 +69,12 @@ export function summariseTestRun(result: RunResult, command: string): TestReport
       buildFindings: [],
       durationMs: result.durationMs,
       command,
+      timedOut: false,
     };
   }
 
   // If no test results, the build must have failed — parse MSBuild diagnostics
-  const buildFindings = parseMsbuildDiagnostics(result.stdout);
+  const buildFindings = parseMsbuildDiagnostics(text);
 
   return {
     ok: false,
@@ -60,6 +83,7 @@ export function summariseTestRun(result: RunResult, command: string): TestReport
     buildFindings,
     durationMs: result.durationMs,
     command,
+    timedOut: false,
   };
 }
 
