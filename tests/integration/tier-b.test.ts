@@ -1,0 +1,248 @@
+/**
+ * Integration coverage against a REAL Godot binary — every other test in this suite is
+ * parser-level and runs with no Godot and no .NET installed (deliberate: it keeps the suite fast
+ * and portable), which means nothing else here has ever proven the tools work against the real
+ * thing. This file closes that gap.
+ *
+ * Gated on `GODOT_TEST_BINARY`: unset (or pointing at a path that doesn't exist), the whole block
+ * is `describe.skip`, selected at module scope — `npm test` stays green and fast with no toolchain
+ * present. Set to a real Godot 4.7+ binary, the block actually executes. A skipped test that has
+ * never once been run is not evidence of anything, so both modes must be run and reported.
+ *
+ * None of the six cases below needs .NET/dotnet (no C# script, no autoload written in C#), so
+ * there is no separate `hasDotnet` gate in this file — build_csharp/run_tests already have their
+ * own parser-level coverage elsewhere, and this file's job is only to prove the GDScript/shader/
+ * run/docs paths against the real engine.
+ */
+import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { validateScript, checkShaders } from "../../src/tools/validate.js";
+import { runProject } from "../../src/tools/run.js";
+import { getClassDoc } from "../../src/tools/docs.js";
+
+const GODOT = process.env.GODOT_TEST_BINARY ?? "";
+const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
+const d = hasGodot ? describe : describe.skip;
+
+if (!hasGodot) {
+  // eslint-disable-next-line no-console
+  console.log(
+    "[tier-b integration] GODOT_TEST_BINARY not set (or does not exist) — skipping. Set it to a " +
+      "real Godot 4.7+ binary to run this block; see README.md."
+  );
+}
+
+function freshProject(prefix: string): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `godot-mcp-it-${prefix}-`));
+  return root;
+}
+
+/**
+ * Discovered running this file against a real Godot binary on a machine with a live X/Wayland
+ * DISPLAY: for a "can't run project" class of error (e.g. no main scene defined), Godot's
+ * OS::alert() fallback unconditionally execs `zenity` to show a native GUI dialog — it does not
+ * check whether a display is actually usable first. That dialog is a real subprocess which
+ * inherits Godot's stdout/stderr pipe file descriptors, and Node's `close` event (which
+ * runProcess/startProcess both wait on to resolve/mark-not-running) never fires until EVERY
+ * process holding those pipes open exits — so as long as the dialog sits there waiting for a
+ * click, `close` never fires, even after the Godot process itself has been SIGKILLed and is fully
+ * gone (verified via /proc: no zombie, no lingering Godot process, yet `close` still never came).
+ * `--quit-after` doesn't save this either, since it needs the main loop to run frames, and that
+ * never starts.
+ *
+ * Rather than depend on a workstation happening to have no DISPLAY (true on CI, false on this
+ * dev box), this hides `zenity`/`kdialog`/`Xdialog` from PATH for just the spawned Godot process,
+ * which makes OS::alert() fail its exec and fall back to a plain stdout print instead — matching
+ * true headless/CI conditions and letting the process exit normally and quickly. Not fixed at the
+ * source (runProject exposes no `env` override, and teaching runProcess/startProcess to always
+ * kill a whole process group is a real but separate change) — recorded in progress.md instead.
+ */
+function pathWithoutDialogHelpers(): string {
+  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const helpers = ["zenity", "kdialog", "Xdialog"];
+  return dirs.filter((dir) => !helpers.some((h) => fs.existsSync(path.join(dir, h)))).join(path.delimiter);
+}
+
+async function withoutDialogHelpers<T>(fn: () => Promise<T>): Promise<T> {
+  const original = process.env.PATH;
+  process.env.PATH = pathWithoutDialogHelpers();
+  try {
+    return await fn();
+  } finally {
+    process.env.PATH = original;
+  }
+}
+
+function writeProjectGodot(root: string, extra = ""): void {
+  fs.writeFileSync(
+    path.join(root, "project.godot"),
+    `config_version=5\n\n[application]\n\nconfig/name="tier-b-${path.basename(root)}"\n${extra}`
+  );
+}
+
+d("Tier B against a real Godot binary", () => {
+  it(
+    "validate_script reports a GDScript parse error with the file and line",
+    async () => {
+      const root = freshProject("validate-bad");
+      writeProjectGodot(root);
+      fs.writeFileSync(path.join(root, "broken.gd"), "func broke(:\n");
+
+      const report = await validateScript(root, "res://broken.gd", { binary: GODOT, timeoutMs: 30_000 });
+
+      expect(report.ok).toBe(false);
+      expect(report.findings.length).toBeGreaterThan(0);
+      const finding = report.findings.find((f) => f.file === "res://broken.gd");
+      expect(finding).toBeDefined();
+      expect(finding?.line).toBeGreaterThan(0);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "validate_script reports success for a valid GDScript file",
+    async () => {
+      const root = freshProject("validate-good");
+      writeProjectGodot(root);
+      fs.writeFileSync(path.join(root, "good.gd"), "extends Node\n\nfunc _ready() -> void:\n\tpass\n");
+
+      const report = await validateScript(root, "res://good.gd", { binary: GODOT, timeoutMs: 30_000 });
+
+      expect(report.ok).toBe(true);
+      expect(report.findings).toEqual([]);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "check_shaders attributes a broken shader to its own file, ordered good-then-bad",
+    async () => {
+      // Named "a_good"/"b_broken" to document intent (good shader, then a broken one) — the exact
+      // scenario that previously misattributed the error to the WORKING file (see progress.md,
+      // Task 7 fix round 1). Godot's own directory-listing order is not alphabetical in practice
+      // (verified: on this filesystem it visits b_broken before a_good), so `checked` below is
+      // compared as a set rather than asserting a specific traversal order — the property under
+      // test is attribution correctness, not which file Godot happens to enumerate first.
+      const root = freshProject("shaders");
+      writeProjectGodot(root);
+      fs.writeFileSync(
+        path.join(root, "a_good.gdshader"),
+        "shader_type canvas_item;\n\nvoid fragment() {\n\tCOLOR = vec4(1.0, 0.0, 0.0, 1.0);\n}\n"
+      );
+      fs.writeFileSync(
+        path.join(root, "b_broken.gdshader"),
+        // Missing semicolon: a real parse error, not a warning.
+        "shader_type canvas_item;\n\nvoid fragment() {\n\tCOLOR = vec4(1.0, 0.0, 0.0, 1.0)\n}\n"
+      );
+
+      const report = await checkShaders(root, { binary: GODOT, timeoutMs: 60_000 });
+
+      expect(report.ok).toBe(false);
+      expect([...report.checked].sort()).toEqual(["res://a_good.gdshader", "res://b_broken.gdshader"]);
+      expect(report.findings.length).toBeGreaterThan(0);
+      // Every attributed (non-null file) finding must point at the broken file — none may point
+      // at the good one.
+      const attributed = report.findings.filter((f) => f.file !== null);
+      expect(attributed.length).toBeGreaterThan(0);
+      for (const f of attributed) {
+        expect(f.file).toBe("res://b_broken.gdshader");
+      }
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    60_000
+  );
+
+  it(
+    "run_project reports failure for a project whose autoload cannot instantiate, despite Godot exiting 0 (P15)",
+    async () => {
+      const root = freshProject("autoload-fail");
+      // A valid main scene, so the ONLY error this run can surface is the autoload failure —
+      // isolating P15 from the separate "no main scene" case covered below.
+      fs.writeFileSync(
+        path.join(root, "Main.tscn"),
+        '[gd_scene load_steps=1 format=3]\n\n[node name="Main" type="Node"]\n'
+      );
+      // Autoloads must extend Node (or a Node subclass) to be instantiable. A RefCounted script
+      // is syntactically valid GDScript but fails autoload instantiation — exactly the
+      // "catastrophic script failure reported as success by the exit code" case P15 documents.
+      fs.writeFileSync(path.join(root, "bad_autoload.gd"), "extends RefCounted\n");
+      writeProjectGodot(
+        root,
+        'run/main_scene="res://Main.tscn"\n\n[autoload]\n\nBad="*res://bad_autoload.gd"\n'
+      );
+
+      const outcome = await withoutDialogHelpers(() =>
+        runProject(root, { frames: 5, binary: GODOT, timeoutMs: 60_000 })
+      );
+
+      expect(outcome.mode).toBe("completed");
+      if (outcome.mode !== "completed") throw new Error("unreachable");
+      expect(outcome.report.exitCode).toBe(0);
+      expect(outcome.report.ok).toBe(false);
+      expect(outcome.report.findings.length).toBeGreaterThan(0);
+      expect(
+        outcome.report.findings.some((f) => /Failed to instantiate an autoload/.test(f.message))
+      ).toBe(true);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    60_000
+  );
+
+  it(
+    "run_project reports failure for a project with no main scene, from an error Godot prints to stdout (P16)",
+    async () => {
+      const root = freshProject("no-main-scene");
+      // No `run/main_scene` set at all — nothing else in the project either, so the only possible
+      // error is "no main scene defined", which Godot prints to STDOUT rather than stderr.
+      writeProjectGodot(root);
+
+      const outcome = await withoutDialogHelpers(() =>
+        runProject(root, { frames: 5, binary: GODOT, timeoutMs: 30_000 })
+      );
+
+      expect(outcome.mode).toBe("completed");
+      if (outcome.mode !== "completed") throw new Error("unreachable");
+      expect(outcome.report.timedOut).toBe(false);
+      expect(outcome.report.ok).toBe(false);
+      expect(outcome.report.findings.length).toBeGreaterThan(0);
+      expect(outcome.report.findings.some((f) => /no main scene/.test(f.message))).toBe(true);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "godot_class_doc builds an index and returns Node2D with its real methods",
+    async () => {
+      const root = freshProject("docs-project");
+      writeProjectGodot(root);
+      // Points the cache at a throwaway temp dir so this test neither depends on nor pollutes a
+      // developer's real ~/.cache (or wherever GODOT_MCP_DOCS_CACHE / the OS default points).
+      const cacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-it-docs-cache-"));
+
+      const doc = await getClassDoc(root, "Node2D", { binary: GODOT, cacheRoot, timeoutMs: 180_000 });
+
+      expect("methods" in doc).toBe(true);
+      if (!("methods" in doc)) throw new Error("unreachable");
+      expect(doc.name).toBe("Node2D");
+      expect(doc.inherits).toBe("CanvasItem");
+      expect(doc.methods.length).toBeGreaterThan(0);
+      // Real, documented Node2D methods — not fixture data, the actual doctool output.
+      expect(doc.methods.some((m) => m.name === "apply_scale")).toBe(true);
+      expect(doc.methods.some((m) => m.name === "get_angle_to")).toBe(true);
+
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(cacheRoot, { recursive: true, force: true });
+    },
+    180_000
+  );
+});
