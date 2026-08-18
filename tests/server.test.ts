@@ -42,6 +42,8 @@ const EXPECTED_TOOLS = [
   "get_project_info",
   "rename_node",
   "reparent_node",
+  "build_csharp",
+  "build_godot_artifacts",
 ];
 
 /**
