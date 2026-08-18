@@ -61,13 +61,38 @@ describe("updateProjectUids", () => {
     expect(report.stillMissing).toEqual([]);
   });
 
-  it("reports a still-missing sidecar when the run does not create it", async () => {
+  // `stillMissing` IS this tool's ground truth — the before/after filesystem scan it is documented
+  // as resting on instead of scraping output. Measured against a real Godot binary with `scripts/`
+  // read-only, it returned ok:true created:[] stillMissing:['res://scripts/A.gd',
+  // 'res://scripts/B.gd']: the tool computed the answer and then ignored it. Godot prints no error
+  // in that case, so findings alone can never see the failure.
+  it("reports a still-missing sidecar as a FAILURE, not a success with a caveat", async () => {
     root = freshRoot();
     fs.writeFileSync(path.join(root, "A.gd"), "extends Node\n");
     const binary = writeFakeGodot(root, "exit 0");
     const report = await updateProjectUids(root, { binary });
     expect(report.created).toEqual([]);
     expect(report.stillMissing).toEqual(["res://A.gd"]);
+    expect(report.ok).toBe(false);
+  });
+
+  it("reports ok only when nothing is left missing", async () => {
+    root = freshRoot();
+    fs.writeFileSync(path.join(root, "A.gd"), "extends Node\n");
+    fs.writeFileSync(path.join(root, "B.gd"), "extends Node\n");
+    const binary = writeFakeGodot(
+      root,
+      `touch "${path.join(root, "A.gd.uid")}"\nexit 0`
+    );
+    const partial = await updateProjectUids(root, { binary });
+    expect(partial.created).toEqual(["res://A.gd"]);
+    expect(partial.stillMissing).toEqual(["res://B.gd"]);
+    expect(partial.ok).toBe(false);
+
+    fs.writeFileSync(path.join(root, "B.gd.uid"), "uid://x\n");
+    const complete = await updateProjectUids(root, { binary });
+    expect(complete.stillMissing).toEqual([]);
+    expect(complete.ok).toBe(true);
   });
 
   it("parses findings from both stdout and stderr (P16)", async () => {

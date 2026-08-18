@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { runProcess } from "../cli/process.js";
-import { parseGodotOutput, type Finding } from "../cli/parse.js";
+import { parseBothStreams, type Finding } from "../cli/parse.js";
 import { requireGodot, godotArgs } from "../cli/godot.js";
 import { resolveInProject, toResPath } from "../core/paths.js";
 import { existsInProject } from "../scene/io.js";
@@ -103,15 +103,21 @@ export async function updateProjectUids(
   });
 
   // P16: Godot splits its errors across both streams — parse both, same as run_project/validate_script.
-  const findings = [...parseGodotOutput(result.stdout), ...parseGodotOutput(result.stderr)];
+  const findings = parseBothStreams(result);
   const hasErrors = findings.some((f) => f.severity === "error");
 
   const stillMissingSet = new Set(findMissingUidSidecars(projectRoot));
   const created = [...before].filter((p) => !stillMissingSet.has(p));
   const stillMissing = [...before].filter((p) => stillMissingSet.has(p));
 
+  // `stillMissing` IS the ground truth for this tool: it is the before/after filesystem scan, the
+  // very thing the doc comment above says the report rests on instead of scraping output. Reporting
+  // ok while handing back a non-empty stillMissing (measured: with `scripts/` read-only, this
+  // returned ok:true, created:[], stillMissing:['res://scripts/A.gd','res://scripts/B.gd']) is the
+  // tool computing the answer and then ignoring it. Godot prints no error in that case, so
+  // findings alone cannot see the failure — the scan must decide.
   return {
-    ok: !result.timedOut && !hasErrors,
+    ok: !result.timedOut && !hasErrors && stillMissing.length === 0,
     created,
     stillMissing,
     findings,
@@ -184,7 +190,7 @@ export async function exportMeshLibrary(
     timeoutMs: opts.timeoutMs ?? 60_000,
   });
 
-  const findings = [...parseGodotOutput(result.stdout), ...parseGodotOutput(result.stderr)];
+  const findings = parseBothStreams(result);
   const hasErrors = findings.some((f) => f.severity === "error");
 
   const items = collectMarkers(result.stdout, "MCP_MESH_ITEM: ");
