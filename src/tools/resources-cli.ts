@@ -9,6 +9,7 @@ import { requireGodot, godotArgs } from "../cli/godot.js";
 import { resolveInProject, toResPath } from "../core/paths.js";
 import { existsInProject } from "../scene/io.js";
 import { GodotMcpError } from "../core/errors.js";
+import { collectMarkers } from "../cli/markers.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 import { baseReport, type ToolReport } from "./report.js";
 
@@ -135,14 +136,6 @@ export interface ExportMeshLibraryOptions {
   binary?: string;
   /** Only include children with these exact names; omit to include every eligible child. */
   meshItemNames?: string[];
-}
-
-function collectMarkers(text: string, prefix: string): string[] {
-  const re = new RegExp(`^${prefix}(.*)$`, "gm");
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text))) out.push(m[1]);
-  return out;
 }
 
 /**

@@ -10,6 +10,7 @@ import { languageForPath } from "../scripts/templates.js";
 import { resolveInProject } from "../core/paths.js";
 import { existsInProject } from "../scene/io.js";
 import { GodotMcpError } from "../core/errors.js";
+import { collectMarkers } from "../cli/markers.js";
 import { buildCsharp } from "./build.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 import { baseReport, type ToolReport } from "./report.js";
@@ -93,16 +94,6 @@ export interface ShaderCheckReport extends ToolReport {
   checked: string[];
 }
 
-const SHADER_MARKER_RE = /^MCP_SHADER_CHECK: (.+)$/;
-
-function collectMarkers(text: string): string[] {
-  const out: string[] = [];
-  for (const line of text.split("\n")) {
-    const m = line.match(SHADER_MARKER_RE);
-    if (m) out.push(m[1]);
-  }
-  return out;
-}
 
 /**
  * Parse stderr in a SINGLE pass that produces findings already attributed, rather than producing
@@ -141,7 +132,7 @@ function parseAttributedStderr(stderr: string): Finding[] {
   };
 
   for (const line of stderr.split("\n")) {
-    const markerMatch = line.match(SHADER_MARKER_RE);
+    const markerMatch = line.match(/^MCP_SHADER_CHECK: (.+)$/);
     if (markerMatch) {
       flush();
       marker = markerMatch[1];
@@ -166,7 +157,7 @@ function parseAttributedStderr(stderr: string): Finding[] {
  * marker, because cross-stream ordering carries no information.
  */
 export function summariseShaderCheck(result: RunResult, command: string): ShaderCheckReport {
-  const checked = [...collectMarkers(result.stdout), ...collectMarkers(result.stderr)];
+  const checked = [...collectMarkers(result.stdout, "MCP_SHADER_CHECK:"), ...collectMarkers(result.stderr, "MCP_SHADER_CHECK:")];
   const findings = [...parseGodotOutput(result.stdout), ...parseAttributedStderr(result.stderr)];
 
   const hasErrors = findings.some((f) => f.severity === "error");
