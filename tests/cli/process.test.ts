@@ -31,6 +31,45 @@ describe("runProcess", () => {
   it("reports a command that does not exist as an error, not a silent empty result", async () => {
     await expect(runProcess("definitely-not-a-real-command-xyz", [], { timeoutMs: 5000 })).rejects.toThrow();
   });
+
+  it("resolves at the timeout even when a grandchild still holds the pipes", async () => {
+    // The child exits immediately, but leaves a background process holding stdout/stderr open.
+    // `close` will never fire; `exit` will. This is the zenity case, reduced.
+    const t0 = Date.now();
+    const r = await runProcess("sh", ["-c", "sleep 30 & echo started; exit 0"], { timeoutMs: 1500 });
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(6000);
+    expect(r.stdout).toContain("started");
+  });
+
+  it("kills the whole process group on timeout, leaving no survivor", async () => {
+    // A broad `pgrep -f "sleep 30"` would catch unrelated sleeps on a busy machine, which would
+    // make this flaky. Instead, both processes in the group are renamed (via bash's `exec -a`) to
+    // a marker unique to this test run (timestamp + random suffix), so the post-run pgrep can only
+    // match processes THIS test spawned — never a coincidental unrelated one.
+    const marker = `mcp-orphan-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const r = await runProcess(
+      "bash",
+      ["-c", `(exec -a ${marker}-bg sleep 30) & exec -a ${marker}-fg sleep 30`],
+      { timeoutMs: 1000 }
+    );
+    expect(r.timedOut).toBe(true);
+    // Grace window for the kill signal to actually land before we check for survivors.
+    await new Promise((res) => setTimeout(res, 500));
+    // Anchored at the start of the command line: the renamed processes' cmdline literally BEGINS
+    // with the marker (that's what `exec -a` sets argv[0] to), while the pgrep-invoking shell
+    // below only mentions the marker later in its own `-c` script text — so the anchor excludes
+    // that shell from matching itself and only counts genuine survivors.
+    const survivors = await runProcess("sh", ["-c", `pgrep -f "^${marker}-" | wc -l`], { timeoutMs: 5000 });
+    expect(survivors.stdout.trim()).toBe("0");
+  });
+
+  it("still reports a normal fast exit correctly", async () => {
+    const r = await runProcess("sh", ["-c", "echo hi"], { timeoutMs: 5000 });
+    expect(r.stdout.trim()).toBe("hi");
+    expect(r.exitCode).toBe(0);
+    expect(r.timedOut).toBe(false);
+  });
 });
 
 describe("startProcess", () => {

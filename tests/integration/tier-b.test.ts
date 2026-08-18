@@ -44,20 +44,32 @@ function freshProject(prefix: string): string {
  * DISPLAY: for a "can't run project" class of error (e.g. no main scene defined), Godot's
  * OS::alert() fallback unconditionally execs `zenity` to show a native GUI dialog — it does not
  * check whether a display is actually usable first. That dialog is a real subprocess which
- * inherits Godot's stdout/stderr pipe file descriptors, and Node's `close` event (which
- * runProcess/startProcess both wait on to resolve/mark-not-running) never fires until EVERY
- * process holding those pipes open exits — so as long as the dialog sits there waiting for a
- * click, `close` never fires, even after the Godot process itself has been SIGKILLed and is fully
- * gone (verified via /proc: no zombie, no lingering Godot process, yet `close` still never came).
- * `--quit-after` doesn't save this either, since it needs the main loop to run frames, and that
- * never starts.
+ * inherits Godot's stdout/stderr pipe file descriptors.
  *
- * Rather than depend on a workstation happening to have no DISPLAY (true on CI, false on this
- * dev box), this hides `zenity`/`kdialog`/`Xdialog` from PATH for just the spawned Godot process,
- * which makes OS::alert() fail its exec and fall back to a plain stdout print instead — matching
- * true headless/CI conditions and letting the process exit normally and quickly. Not fixed at the
- * source (runProject exposes no `env` override, and teaching runProcess/startProcess to always
- * kill a whole process group is a real but separate change) — recorded in progress.md instead.
+ * Task 9 worked around this here by hiding `zenity`/`kdialog`/`Xdialog` from PATH for the spawned
+ * Godot process, so OS::alert() would fail its exec and fall back to a plain stdout print. Task 10
+ * fixed the root cause in src/cli/process.ts: runProcess/startProcess now resolve on `exit` rather
+ * than `close`, and spawn the child detached so a timeout kills the whole process group, not just
+ * the immediate child — a zenity surviving Godot no longer blocks resolution, and no longer
+ * survives Godot's own group-kill (verified directly against the real binary; see task-10-report.md).
+ *
+ * That fix is what makes the "autoload cannot instantiate" case below safe to run with the real
+ * PATH: that scenario never reaches OS::alert() (a bad autoload just logs and the process exits
+ * normally), so the workaround has been dropped from it — it now exercises the unmodified PATH.
+ *
+ * The "no main scene" case is different in kind, not just in speed: OS::alert() there blocks
+ * Godot's main thread on the dialog INDEFINITELY (a --quit-after frame budget can't save it either,
+ * since the main loop that would run those frames never starts). With a real DISPLAY and a real
+ * zenity, this run therefore can only ever resolve via our own group-kill timeout — confirmed
+ * directly (removing the workaround here made the test time out against the vitest per-test bound,
+ * not against the fix: the process itself was still gone, no zenity/Godot survivor, once the
+ * internal timeout fired). That is a genuinely different outcome (timedOut: true, no natural exit
+ * code) than what this test exists to check — P16's stdout-parsing behavior of a NORMALLY
+ * completing process — so the two are not comparable, and the workaround stays for this one case,
+ * scoped narrowly to just this test, so it keeps testing what it was written to test. The
+ * timeout-survival behavior itself is already covered directly: unit tests in
+ * tests/cli/process.test.ts, and a real-binary reproduction of this exact zenity scenario recorded
+ * in task-10-report.md.
  */
 function pathWithoutDialogHelpers(): string {
   const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
@@ -178,9 +190,7 @@ d("Tier B against a real Godot binary", () => {
         'run/main_scene="res://Main.tscn"\n\n[autoload]\n\nBad="*res://bad_autoload.gd"\n'
       );
 
-      const outcome = await withoutDialogHelpers(() =>
-        runProject(root, { frames: 5, binary: GODOT, timeoutMs: 60_000 })
-      );
+      const outcome = await runProject(root, { frames: 5, binary: GODOT, timeoutMs: 60_000 });
 
       expect(outcome.mode).toBe("completed");
       if (outcome.mode !== "completed") throw new Error("unreachable");
@@ -204,6 +214,10 @@ d("Tier B against a real Godot binary", () => {
       // error is "no main scene defined", which Godot prints to STDOUT rather than stderr.
       writeProjectGodot(root);
 
+      // See the module-level comment above pathWithoutDialogHelpers: this path uniquely hits
+      // OS::alert() -> zenity, which blocks Godot's main thread indefinitely with a live DISPLAY,
+      // so this test (which checks the stdout-parsing behavior of a NORMALLY completing process)
+      // still needs zenity hidden from PATH to get that normal completion.
       const outcome = await withoutDialogHelpers(() =>
         runProject(root, { frames: 5, binary: GODOT, timeoutMs: 30_000 })
       );
