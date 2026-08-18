@@ -34,6 +34,8 @@ const EXPECTED_TOOLS = [
   "add_autoload",
   "remove_autoload",
   "list_input_actions",
+  "set_input_action",
+  "remove_input_action",
   "create_resource",
   "get_uid",
   "list_projects",

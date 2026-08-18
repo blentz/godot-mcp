@@ -149,6 +149,121 @@ export async function listInputActions(
   return section ? entriesOf(section).map((e) => ({ name: e.key, raw: e.value })) : [];
 }
 
+/**
+ * A single input event bound to an action. Scope is deliberately narrow: `InputEventKey` by
+ * `physical_keycode` is the only class whose Godot 4.7 ConfigFile serialization has been
+ * observed (read from a real project.godot, and confirmed against Godot 4.7.1's own ConfigFile
+ * writer). Every other class — InputEventJoypadButton, InputEventMouseButton,
+ * InputEventJoypadMotion, etc. — is refused by `setInputAction` rather than guessed; guessing at
+ * an unobserved serialization is exactly what deferred this tool in the first place.
+ */
+export interface InputEventSpec {
+  class: "InputEventKey";
+  physical_keycode: number;
+}
+
+export interface InputActionSpec {
+  /** Defaults to 0.5, matching Godot's own default for a newly-created action. */
+  deadzone?: number;
+  events: InputEventSpec[];
+}
+
+/**
+ * Render a float the way Godot's Variant writer does: a value with no fractional part still
+ * gets a trailing ".0" (confirmed against Godot 4.7.1: `deadzone=1.0` writes as "1.0", not "1"),
+ * because the field is statically typed as float in the Dictionary Godot serializes. Any other
+ * value round-trips through JS's own shortest-round-trip formatting, which agrees with Godot's
+ * writer for the deadzone values this tool actually produces (its own default, and whatever a
+ * caller passes through untransformed).
+ */
+function formatFloat(n: number): string {
+  return Number.isInteger(n) ? `${n}.0` : String(n);
+}
+
+/**
+ * Render one event's field lines (no surrounding braces), keys in the alphabetical order Godot's
+ * ConfigFile writer sorts a Dictionary's keys into — confirmed against Godot 4.7.1 by writing the
+ * same event with fields set in a different order and observing identical, sorted output.
+ */
+function renderEventFields(ev: InputEventSpec): string[] {
+  return [
+    `"class": "${ev.class}",`,
+    `"physical_keycode": ${ev.physical_keycode},`,
+    `"resource_local_to_scene": false`,
+  ];
+}
+
+/**
+ * Render the `"events": [...]` line(s). An empty array stays on one line (`"events": []`), as
+ * Godot writes it. With events present, each dict opens with `{` at the end of the previous
+ * line and closes with `}` immediately followed by `, {` for the next element on the SAME
+ * line — confirmed against Godot 4.7.1's own ConfigFile writer for a two-event action; every
+ * observed real project.godot only had one event per action, so the single-event shape is
+ * pinned by that corpus and the multi-event shape by this direct probe.
+ */
+function renderEventsLines(events: InputEventSpec[]): string[] {
+  if (events.length === 0) return [`"events": []`];
+  const lines: string[] = [`"events": [{`];
+  events.forEach((ev, i) => {
+    lines.push(...renderEventFields(ev));
+    if (i < events.length - 1) lines.push(`}, {`);
+  });
+  lines.push(`}]`);
+  return lines;
+}
+
+/**
+ * Render an input action's full value text — everything after `name=` — exactly as Godot's
+ * ConfigFile writer emits it: the value opens on the assignment line with `{`, every nested
+ * brace/bracket opens at end-of-line, and continuation lines are not indented. Throws
+ * PARSE_FAILED, naming the class, for any event whose class is not InputEventKey.
+ */
+function renderInputActionValue(action: InputActionSpec, ending: "\n" | "\r\n"): string {
+  for (const ev of action.events) {
+    if (ev.class !== "InputEventKey") {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `Cannot write an input event of class "${ev.class}": only InputEventKey is currently ` +
+          `supported. Its Godot 4.7 ConfigFile serialization has not been observed, and ` +
+          `guessing at it is exactly the mistake that deferred this tool before. Reading ` +
+          `actions that already use this class still works; only writing them is refused.`
+      );
+    }
+  }
+  const deadzone = action.deadzone ?? 0.5;
+  const lines = ["{", `"deadzone": ${formatFloat(deadzone)},`, ...renderEventsLines(action.events), "}"];
+  return lines.join(ending);
+}
+
+/**
+ * Set, replace, or remove one input action. `action === null` removes it; removing a name that
+ * is not bound, or that doesn't exist because the project has no [input] section at all,
+ * succeeds without changing the file (mirrors `setProjectSetting`/`setAutoload`'s no-op-remove
+ * contract) — the section is only created on the write path, never merely to look for a key to
+ * remove from it.
+ */
+export async function setInputAction(
+  projectRoot: string,
+  name: string,
+  action: InputActionSpec | null,
+  dryRun: boolean
+): Promise<WriteResult> {
+  const blocks = await readProjectBlocks(projectRoot);
+  if (action === null) {
+    const existing = blocks.find((b) => b.type === "input");
+    if (existing) removeEntry(existing, name);
+  } else {
+    const ending = blocks[0]?.lineEnding ?? "\n";
+    const value = renderInputActionValue(action, ending);
+    const section = findOrCreateSection(blocks, "input");
+    setEntry(section, name, value, {
+      sep: entriesOf(section)[0]?.sep ?? "=",
+      insert: projectGodotInsertPolicy(section),
+    });
+  }
+  return writeProjectBlocks(projectRoot, blocks, dryRun);
+}
+
 export function registerProjectConfigTools(server: McpServer): void {
   server.registerTool(
     "get_project_settings",
@@ -276,9 +391,7 @@ export function registerProjectConfigTools(server: McpServer): void {
   server.registerTool(
     "list_input_actions",
     {
-      description:
-        "List input actions with their raw definitions. Read-only: writing input events is deferred until " +
-        "Godot's InputEvent serialization has been probed rather than guessed.",
+      description: "List input actions with their raw definitions.",
       inputSchema: {
         project: z.string().optional().describe(
           "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
@@ -288,6 +401,81 @@ export function registerProjectConfigTools(server: McpServer): void {
     async ({ project }) => {
       try {
         return ok(await listInputActions(requireProjectRoot(project)));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  const inputEventSchema = z.object({
+    class: z.string().describe(
+      'Event class. Only "InputEventKey" is currently supported; any other class is refused ' +
+        "with PARSE_FAILED rather than guessed at, since its serialization has not been observed."
+    ),
+    physical_keycode: z.number().int().describe(
+      "Godot Key enum value for the physical key, e.g. 87 for W, 4194305 for Escape."
+    ),
+  });
+
+  server.registerTool(
+    "set_input_action",
+    {
+      description:
+        "Create or replace an input action's key bindings, writing Godot's exact ConfigFile layout for " +
+        '"[input]" entries. Scope is deliberately narrow: only InputEventKey events (by physical_keycode) ' +
+        "are supported; any other event class is refused rather than guessed at. Creates the [input] " +
+        "section if needed. Reading actions bound to unsupported classes (via list_input_actions) is " +
+        "unaffected — only writing them is refused.",
+      inputSchema: {
+        name: z.string().describe('Action name, e.g. "move_up".'),
+        events: z.array(inputEventSchema).describe(
+          "Key bindings for this action, in order. An empty array is valid (an action with no bound keys)."
+        ),
+        deadzone: z.number().optional().describe(
+          "Analog deadzone for this action. Defaults to 0.5, matching Godot's own default."
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
+      },
+    },
+    async ({ name, events, deadzone, project, dry_run }) => {
+      try {
+        // `class` is validated at runtime by setInputAction/renderInputActionValue (PARSE_FAILED
+        // for anything but "InputEventKey"), not narrowed by the schema — the schema takes a
+        // plain string so an unsupported class reaches that check instead of a generic zod
+        // rejection, which is what lets the error name the offending class.
+        return ok(
+          await setInputAction(requireProjectRoot(project), name, { deadzone, events: events as InputEventSpec[] }, dry_run)
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "remove_input_action",
+    {
+      description:
+        "Remove an input action. Removing a name that is not bound, or that doesn't exist because the " +
+        "project has no [input] section at all, succeeds without changing the file.",
+      inputSchema: {
+        name: z.string().describe('Action name to remove, e.g. "move_up".'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
+      },
+    },
+    async ({ name, project, dry_run }) => {
+      try {
+        return ok(await setInputAction(requireProjectRoot(project), name, null, dry_run));
       } catch (e) {
         return fail(e);
       }

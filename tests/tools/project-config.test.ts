@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  getProjectSettings, setProjectSetting, listAutoloads, setAutoload, listInputActions,
+  getProjectSettings, setProjectSetting, listAutoloads, setAutoload, listInputActions, setInputAction,
 } from "../../src/tools/project-config.js";
+import { parseSceneFile, serializeSceneFile } from "../../src/scene/model.js";
 
 const PROJECT = `config_version=5
 
@@ -182,5 +183,132 @@ describe("listInputActions", () => {
     const actions = await listInputActions(root);
     expect(actions.map((a) => a.name)).toEqual(["move_left"]);
     expect(actions[0].raw).toContain('"deadzone": 0.2');
+  });
+});
+
+describe("setInputAction", () => {
+  const EXACT = `{
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 87,
+"resource_local_to_scene": false
+}]
+}`;
+
+  it("emits Godot's exact ConfigFile layout for a new action, character for character", async () => {
+    await setInputAction(root, "move_up", { events: [{ class: "InputEventKey", physical_keycode: 87 }] }, false);
+    const text = fs.readFileSync(path.join(root, "project.godot"), "utf8");
+    expect(text).toContain(`move_up=${EXACT}\n`);
+  });
+
+  it("creates a new action in a project that already has an [input] section", async () => {
+    await setInputAction(root, "jump", { events: [{ class: "InputEventKey", physical_keycode: 32 }] }, false);
+    const actions = await listInputActions(root);
+    expect(actions.map((a) => a.name)).toEqual(["move_left", "jump"]);
+  });
+
+  it("creates a new action in a project with no [input] section at all", async () => {
+    const bareRoot = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cfg-noinput-"));
+    try {
+      fs.writeFileSync(path.join(bareRoot, "project.godot"), "config_version=5\n\n[application]\n\nconfig/name=\"X\"\n");
+      await setInputAction(bareRoot, "jump", { events: [{ class: "InputEventKey", physical_keycode: 32 }] }, false);
+      const actions = await listInputActions(bareRoot);
+      expect(actions.map((a) => a.name)).toEqual(["jump"]);
+      expect(actions[0].raw).toContain('"physical_keycode": 32');
+      const text = fs.readFileSync(path.join(bareRoot, "project.godot"), "utf8");
+      expect(text).toContain("[input]");
+    } finally {
+      fs.rmSync(bareRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces an existing action's definition", async () => {
+    await setInputAction(root, "move_left", { deadzone: 0.7, events: [{ class: "InputEventKey", physical_keycode: 65 }] }, false);
+    const actions = await listInputActions(root);
+    expect(actions.map((a) => a.name)).toEqual(["move_left"]);
+    expect(actions[0].raw).toContain('"deadzone": 0.7');
+    expect(actions[0].raw).toContain('"physical_keycode": 65');
+  });
+
+  it("removes an action by passing null", async () => {
+    const r = await setInputAction(root, "move_left", null, false);
+    expect(r.changed).toBe(true);
+    expect(await listInputActions(root)).toEqual([]);
+  });
+
+  it("removing an action that does not exist is a no-op", async () => {
+    const r = await setInputAction(root, "does_not_exist", null, false);
+    expect(r.changed).toBe(false);
+  });
+
+  it("removing a nonexistent action from a project with no [input] section does not create one", async () => {
+    const bareRoot = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cfg-noinput2-"));
+    try {
+      fs.writeFileSync(path.join(bareRoot, "project.godot"), "config_version=5\n");
+      const r = await setInputAction(bareRoot, "jump", null, false);
+      expect(r.changed).toBe(false);
+      expect(fs.readFileSync(path.join(bareRoot, "project.godot"), "utf8")).toBe("config_version=5\n");
+    } finally {
+      fs.rmSync(bareRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an unsupported event class, naming it, without writing", async () => {
+    await expect(
+      setInputAction(root, "shoot", { events: [{ class: "InputEventMouseButton" as any, physical_keycode: 1 }] }, false)
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+    await expect(
+      setInputAction(root, "shoot", { events: [{ class: "InputEventMouseButton" as any, physical_keycode: 1 }] }, false)
+    ).rejects.toThrow(/InputEventMouseButton/);
+    expect(await listInputActions(root)).not.toContainEqual(expect.objectContaining({ name: "shoot" }));
+  });
+
+  it("honours dry_run: writes nothing", async () => {
+    const before = fs.readFileSync(path.join(root, "project.godot"), "utf8");
+    const r = await setInputAction(root, "jump", { events: [{ class: "InputEventKey", physical_keycode: 32 }] }, true);
+    expect(r.written).toBe(false);
+    expect(fs.readFileSync(path.join(root, "project.godot"), "utf8")).toBe(before);
+  });
+
+  it("a written action round-trips byte-identically through parse/serialize", async () => {
+    await setInputAction(root, "jump", { events: [{ class: "InputEventKey", physical_keycode: 32 }] }, false);
+    const text = fs.readFileSync(path.join(root, "project.godot"), "utf8");
+    expect(serializeSceneFile(parseSceneFile(text))).toBe(text);
+  });
+
+  it("list_input_actions reads back exactly what was written", async () => {
+    await setInputAction(root, "jump", { deadzone: 0.5, events: [{ class: "InputEventKey", physical_keycode: 32 }] }, false);
+    const actions = await listInputActions(root);
+    const jump = actions.find((a) => a.name === "jump");
+    expect(jump?.raw).toBe(EXACT.replace("87", "32"));
+  });
+
+  describe("against the real corpus fixture", () => {
+    const FIXTURE = path.join(import.meta.dirname, "../fixtures/scenes/project.godot.txt");
+
+    it("leaves pre-existing actions byte-identical after adding a new one", async () => {
+      const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cfg-fixture-"));
+      try {
+        const original = fs.readFileSync(FIXTURE, "utf8");
+        fs.writeFileSync(path.join(fixtureRoot, "project.godot"), original);
+        const before = await listInputActions(fixtureRoot);
+
+        await setInputAction(
+          fixtureRoot, "brand_new_action", { events: [{ class: "InputEventKey", physical_keycode: 66 }] }, false
+        );
+
+        const after = await listInputActions(fixtureRoot);
+        for (const a of before) {
+          expect(after.find((x) => x.name === a.name)?.raw).toBe(a.raw);
+        }
+        expect(after.map((a) => a.name)).toContain("brand_new_action");
+
+        const text = fs.readFileSync(path.join(fixtureRoot, "project.godot"), "utf8");
+        expect(serializeSceneFile(parseSceneFile(text))).toBe(text);
+      } finally {
+        fs.rmSync(fixtureRoot, { recursive: true, force: true });
+      }
+    });
   });
 });
