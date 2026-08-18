@@ -29,7 +29,11 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 
 /** After `exit` fires, how long to keep collecting any stdio data that is still in flight before
  * resolving, so a fast writer racing the event loop isn't truncated. Not a wait for `close` — just
- * a short grace window on top of `exit`, which is what actually indicates process termination. */
+ * a short grace window on top of `exit`, which is what actually indicates process termination.
+ * What makes any fixed value here safe is pipe backpressure, not the number itself: a child cannot
+ * outrun the reader, so whatever is unread when the window starts is bounded by roughly one pipe
+ * buffer (64KB on Linux), which drains in microseconds — this window is not something to "tune"
+ * for a slower or faster writer. */
 const STDIO_GRACE_MS = 200;
 
 /** Kills an entire process group started with `detached: true` (whose pgid equals its pid). Throws
@@ -149,8 +153,43 @@ export async function runProcess(
       reap();
     }, timeoutMs);
 
+    // Tracks whether the stdio pipes themselves are still open, independent of whether the child
+    // process has exited: a grandchild holding them (e.g. Godot execing zenity) keeps them open
+    // past `exit`, which is exactly the case the grace window exists for.
+    let stdoutOpen = child.stdout != null;
+    let stderrOpen = child.stderr != null;
+    let awaitingGrace = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let exitCode: number | null = null;
+
+    /** Resolves the normal (non-timeout) exit path. Reaps first so property 2 — nothing from this
+     * group survives past resolution — holds on every route into this function, including the
+     * early-resolve route below where nothing was demonstrably still in flight. */
+    const finishNormal = (): void => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      reap();
+      resolve({ stdout, stderr, exitCode, timedOut, durationMs: Date.now() - started });
+    };
+
+    // If both stdio pipes close on their own before the grace window elapses, there is nothing
+    // left in flight for the window to catch — resolve immediately rather than paying the fixed
+    // 200ms on a fast, ordinary exit.
+    const maybeFinishEarly = (): void => {
+      if (awaitingGrace && !stdoutOpen && !stderrOpen) finishNormal();
+    };
+
     child.stdout?.on("data", (d) => (stdout += String(d)));
     child.stderr?.on("data", (d) => (stderr += String(d)));
+    child.stdout?.on("close", () => {
+      stdoutOpen = false;
+      maybeFinishEarly();
+    });
+    child.stderr?.on("close", () => {
+      stderrOpen = false;
+      maybeFinishEarly();
+    });
 
     child.on("error", (e) => {
       if (settled) return;
@@ -167,18 +206,34 @@ export async function runProcess(
 
     // Resolve on `exit`, not `close`. `exit` fires as soon as the child process itself has
     // terminated; `close` additionally waits for every inherited stdio stream to close, which a
-    // surviving grandchild (still holding those pipes open) can prevent indefinitely. A short
-    // grace window after `exit` lets any stdio data still in flight land before we read it, so a
-    // fast writer isn't truncated. The group is reaped immediately on `exit` — anything already
-    // written into the pipes stays readable, but nothing new can be spawned or leaked.
+    // surviving grandchild (still holding those pipes open) can prevent indefinitely.
+    //
+    // TIMEOUT path: the group was already killed synchronously by the timer above — killing
+    // immediately is the whole point of a timeout, and waiting politely for a hung process would
+    // defeat it. This `exit` is just the child actually dying in response to that kill, so the
+    // shape below (grace, then resolve) only covers whatever had already landed before the kill.
+    //
+    // NORMAL path: reversed on purpose from a synchronous reap. The grace window is what exists to
+    // let a fast grandchild writer land its output — so it must run BEFORE the group-kill, not
+    // after. Start the window (or resolve immediately if the pipes are already closed and there is
+    // nothing left to wait for), collect whatever arrives, and only reap once it elapses.
     child.on("exit", (code) => {
       if (settled) return;
-      settled = true;
       clearTimeout(timer);
-      reap();
-      setTimeout(() => {
-        resolve({ stdout, stderr, exitCode: code, timedOut, durationMs: Date.now() - started });
-      }, STDIO_GRACE_MS);
+
+      if (timedOut) {
+        settled = true;
+        reap();
+        setTimeout(() => {
+          resolve({ stdout, stderr, exitCode: code, timedOut, durationMs: Date.now() - started });
+        }, STDIO_GRACE_MS);
+        return;
+      }
+
+      exitCode = code;
+      awaitingGrace = true;
+      graceTimer = setTimeout(finishNormal, STDIO_GRACE_MS);
+      maybeFinishEarly();
     });
   });
 }

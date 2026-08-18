@@ -88,6 +88,32 @@ describe("runProcess", () => {
     const survivors = await runProcess("sh", ["-c", `pgrep -f "^${marker}-" | wc -l`], { timeoutMs: 5000 });
     expect(survivors.stdout.trim()).toBe("0");
   });
+
+  // Task 11 regression guard: the group-kill added for the previous test fired synchronously on
+  // `exit`, before the STDIO_GRACE_MS window that exists specifically to let a fast writer race
+  // the event loop. That killed grandchild output arriving inside the window it was meant to
+  // catch. Measured pre-fix: this exact shape resolved with empty stdout, three runs running.
+  it("captures grandchild output written inside the grace window, then reaps the group", async () => {
+    const marker = `LATE_${Date.now()}`;
+    const r = await runProcess("bash", ["-c", `(sleep 0.1; echo ${marker}) & exit 0`], { timeoutMs: 5000 });
+    expect(r.stdout).toContain(marker); // regression guard: this passed before the fix wave
+    expect(r.timedOut).toBe(false);
+    await new Promise((res) => setTimeout(res, 300));
+    // and nothing survives afterwards — the leak fix must still hold.
+    // `pgrep -c -f pattern` rather than `pgrep -f pattern | wc -l`: piping forces bash to fork
+    // (it can't exec-replace itself with two pipeline stages to manage), so the surviving bash -c
+    // process's own argv — which literally contains the quoted "sleep 0.1" pattern text — becomes
+    // a spurious self-match. `-c` alone lets bash exec-replace itself into pgrep, which excludes
+    // its own pid, so only genuine survivors are counted. Verified independently of this fix.
+    const survivors = await runProcess("bash", ["-c", `pgrep -c -f "sleep 0.1"`], { timeoutMs: 5000 });
+    expect(Number(survivors.stdout.trim())).toBe(0);
+  });
+
+  it("does not wait the grace window when nothing more is coming", async () => {
+    const t0 = Date.now();
+    await runProcess("sh", ["-c", "echo quick"], { timeoutMs: 5000 });
+    expect(Date.now() - t0).toBeLessThan(1500);
+  });
 });
 
 describe("startProcess", () => {
