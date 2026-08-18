@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RunResult } from "../cli/process.js";
 import { runProcess } from "../cli/process.js";
-import type { Finding } from "../cli/parse.js";
+import { parseBothStreams, type Finding } from "../cli/parse.js";
 import { requireGodot, godotArgs } from "../cli/godot.js";
 import { collectMarkers } from "../cli/markers.js";
 import { languageForPath } from "../scripts/templates.js";
@@ -49,6 +49,17 @@ const PROPERTY_CHECK_SCRIPT = path.resolve(
  * see summarisePropertyCheck's handling of more than one MCP_CHECK_FOUND marker for the second.
  */
 const NO_NEWLINE_RE = /^[^\r\n]*$/;
+
+/**
+ * Final review, Minor #8: `ScriptInfoOptions` and `PropertyCheckOptions` were byte-identical
+ * duplicates — same two fields, same doc comment on `binary`, 260 lines apart. Neither is
+ * referenced outside this file, so collapsing them is a pure rename with no external impact.
+ */
+export interface CsharpToolOptions {
+  timeoutMs?: number;
+  /** Godot binary path; overrides discovery. */
+  binary?: string;
+}
 
 export interface ScriptMember {
   name: string;
@@ -207,6 +218,31 @@ function buildIncompleteFinding(scriptPath: string): Finding {
   };
 }
 
+/** Final review, Major #2: `script` is echoed straight into script_info.gd's marker stream via
+ * `printerr("MCP_INFO_PATH: ", path)`, the same injection vector `property_check.gd` had for
+ * `node`/`property`. Verified live: a script path containing newlines forged
+ * `MCP_INFO_LOADED: true`, `MCP_INFO_BASE: FAKEBASE`, `MCP_INFO_PROP: Forged|3|0|float`, and
+ * `MCP_INFO_METHODS: 99`, and summariseScriptInfo trusted `loadedMarker[0]`/`baseMarker[0]`/
+ * `methodsMarker[0]` — the first of several markers — reporting the forged result as `ok: true`.
+ * Rejecting newlines in `script` at the zod boundary is the first defense; this is the second,
+ * independent one, mirroring `buildCheckAmbiguousFinding` on the other tool: more than one of
+ * these single-value markers is never legitimate, so ambiguity itself is treated as a failure
+ * rather than trusting index 0. */
+function buildInfoAmbiguousFinding(scriptPath: string, markerName: string, count: number): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `script_info.gd printed ${count} ${markerName} markers for ${scriptPath} — expected exactly ` +
+      `one. This may indicate a forged marker line (e.g. a newline in the script path) rather than ` +
+      `a genuine result, so no verdict can be trusted.`,
+    file: scriptPath,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
 /** Parses one `MCP_INFO_PROP:` marker value, formatted by script_info.gd as
  * `name|typeId|hint|typeString`, into a ScriptMember. */
 function parseProperty(raw: string): ScriptMember {
@@ -241,6 +277,16 @@ export function summariseScriptInfo(result: RunResult, command: string, scriptPa
   const language = languageForPath(scriptPath);
   const findings: Finding[] = [];
 
+  // Final review, Major #3: every other Tier B tool (validate.ts, build.ts) parses Godot's own
+  // ERROR:/WARNING: diagnostics via parseBothStreams; this summariser parsed only its own MCP_*
+  // markers and discarded everything else. Measured cost: a real GDScript syntax error printed a
+  // real parse error with a line number to stderr, and the caller got `line: null` and a message
+  // about base types instead. Collected unconditionally, ahead of every marker-based branch, so
+  // no engine diagnostic is ever silently dropped regardless of which branch below is taken.
+  const engineFindings = parseBothStreams(result);
+  findings.push(...engineFindings);
+  const hasEngineErrors = engineFindings.some((f) => f.severity === "error");
+
   const helperRan = collectMarkers(result.stderr, "MCP_INFO_PATH:").length > 0;
   const loadedMarker = collectMarkers(result.stderr, "MCP_INFO_LOADED:");
   const loaded = loadedMarker[0] === "true";
@@ -254,9 +300,16 @@ export function summariseScriptInfo(result: RunResult, command: string, scriptPa
   // assembly" question when there is no assembly to begin with.
   let assemblyBuilt = language === "gdscript";
   let done = false;
+  // Major #2: true the moment any single-value marker (LOADED/BASE/METHODS) was seen more than
+  // once — positive evidence of a forged marker line, never trusted enough to compute a verdict
+  // from, regardless of what the (untrustworthy) first value happened to say.
+  let ambiguous = false;
 
   if (!helperRan) {
     findings.push(buildHelperDidNotRunFinding(scriptPath));
+  } else if (loadedMarker.length > 1) {
+    ambiguous = true;
+    findings.push(buildInfoAmbiguousFinding(scriptPath, "MCP_INFO_LOADED", loadedMarker.length));
   } else if (!loaded) {
     findings.push(
       loadedMarker.length > 0
@@ -267,28 +320,40 @@ export function summariseScriptInfo(result: RunResult, command: string, scriptPa
     // A marker is present the moment scr != null (script_info.gd always prints it right after a
     // successful load), so its value — possibly the empty string — is authoritative here.
     const baseMarker = collectMarkers(result.stderr, "MCP_INFO_BASE:");
-    baseType = baseMarker.length > 0 ? baseMarker[0] : null;
-    properties = collectMarkers(result.stderr, "MCP_INFO_PROP:").map(parseProperty);
-    signals = collectMarkers(result.stderr, "MCP_INFO_SIGNAL:");
-    const methodsMarker = collectMarkers(result.stderr, "MCP_INFO_METHODS:")[0];
-    methodCount = methodsMarker !== undefined ? Number(methodsMarker) || 0 : 0;
-    done = collectMarkers(result.stderr, "MCP_INFO_DONE:").length > 0;
+    const methodsMarkerAll = collectMarkers(result.stderr, "MCP_INFO_METHODS:");
 
-    // For C#, an empty base type on a script that DID load is exactly the P24 signature of an
-    // unbuilt assembly. For GDScript this stays trivially true per the ruling — the field means
-    // "no build step could have failed here", not "introspection found something".
-    assemblyBuilt = language === "gdscript" ? true : baseType !== "" && baseType !== null;
-
-    // Fix #6: an empty base type means nothing useful was established, regardless of language —
-    // that is this task's whole thesis, not a C#-only concern. The finding's wording differs
-    // (ASSEMBLY_NOT_BUILT only makes sense where an assembly exists to be unbuilt).
-    if (baseType === "") {
+    if (baseMarker.length > 1 || methodsMarkerAll.length > 1) {
+      ambiguous = true;
       findings.push(
-        language === "csharp" ? buildAssemblyNotBuiltFinding(scriptPath) : buildEmptyIntrospectionFinding(scriptPath)
+        buildInfoAmbiguousFinding(
+          scriptPath,
+          baseMarker.length > 1 ? "MCP_INFO_BASE" : "MCP_INFO_METHODS",
+          Math.max(baseMarker.length, methodsMarkerAll.length)
+        )
       );
-    }
-    if (!done) {
-      findings.push(buildIncompleteFinding(scriptPath));
+    } else {
+      baseType = baseMarker.length > 0 ? baseMarker[0] : null;
+      properties = collectMarkers(result.stderr, "MCP_INFO_PROP:").map(parseProperty);
+      signals = collectMarkers(result.stderr, "MCP_INFO_SIGNAL:");
+      methodCount = methodsMarkerAll.length > 0 ? Number(methodsMarkerAll[0]) || 0 : 0;
+      done = collectMarkers(result.stderr, "MCP_INFO_DONE:").length > 0;
+
+      // For C#, an empty base type on a script that DID load is exactly the P24 signature of an
+      // unbuilt assembly. For GDScript this stays trivially true per the ruling — the field means
+      // "no build step could have failed here", not "introspection found something".
+      assemblyBuilt = language === "gdscript" ? true : baseType !== "" && baseType !== null;
+
+      // Fix #6: an empty base type means nothing useful was established, regardless of language —
+      // that is this task's whole thesis, not a C#-only concern. The finding's wording differs
+      // (ASSEMBLY_NOT_BUILT only makes sense where an assembly exists to be unbuilt).
+      if (baseType === "") {
+        findings.push(
+          language === "csharp" ? buildAssemblyNotBuiltFinding(scriptPath) : buildEmptyIntrospectionFinding(scriptPath)
+        );
+      }
+      if (!done) {
+        findings.push(buildIncompleteFinding(scriptPath));
+      }
     }
   }
 
@@ -298,7 +363,15 @@ export function summariseScriptInfo(result: RunResult, command: string, scriptPa
     findings.push(buildTimeoutFinding(scriptPath, result.durationMs));
   }
 
-  const verdictOk = !result.timedOut && helperRan && loaded && done && baseType !== "" && baseType !== null;
+  const verdictOk =
+    !result.timedOut &&
+    helperRan &&
+    !ambiguous &&
+    loaded &&
+    done &&
+    baseType !== "" &&
+    baseType !== null &&
+    !hasEngineErrors;
 
   return {
     ...baseReport(result, command, findings, verdictOk),
@@ -312,11 +385,6 @@ export function summariseScriptInfo(result: RunResult, command: string, scriptPa
   };
 }
 
-export interface ScriptInfoOptions {
-  timeoutMs?: number;
-  /** Godot binary path; overrides discovery. */
-  binary?: string;
-}
 
 /**
  * Ask Godot what a script exposes: its base type, script properties, signals, and method count.
@@ -350,7 +418,7 @@ export interface ScriptInfoOptions {
 export async function getScriptInfo(
   projectRoot: string,
   scriptPath: string,
-  opts: ScriptInfoOptions = {}
+  opts: CsharpToolOptions = {}
 ): Promise<ScriptInfoReport> {
   if (!(await existsInProject(projectRoot, scriptPath))) {
     throw new GodotMcpError("FILE_NOT_FOUND", `No such script: ${scriptPath}.`);
@@ -390,13 +458,18 @@ export interface PropertyCheckReport extends ToolReport {
   exists: boolean;
   source: "script" | "class" | "none";
   propertyType: string | null;
+  /** Final review, Minor #7: `parseFound` used to discard the Variant type id that
+   * property_check.gd already goes to the trouble of printing (`source|typeId|typeString`) —
+   * `ScriptMember` on the sibling tool carries the equivalent `typeId` alongside `type`. `null`
+   * when `source` is `"none"`, matching `propertyType`. */
+  propertyTypeId: number | null;
   suggestions: string[];
 }
 
 /** The helper (property_check.gd) never ran, or ran and printed nothing at all: MCP_CHECK_NODE
  * is its very first line, printed unconditionally before anything that could fail — the same
  * "first marker proves _initialize() was reached" reasoning script_info.gd uses. */
-function buildCheckHelperDidNotRunFinding(node: string, property: string): Finding {
+function buildCheckHelperDidNotRunFinding(node: string, property: string, scenePath: string | null): Finding {
   return {
     severity: "error",
     source: "godot",
@@ -404,7 +477,7 @@ function buildCheckHelperDidNotRunFinding(node: string, property: string): Findi
       `property_check.gd produced no evidence it ran while checking "${property}" on node "${node}": ` +
       `no MCP_CHECK_NODE marker (the helper's first line) was seen. Godot may have failed to start ` +
       `or crashed before reaching the script.`,
-    file: null,
+    file: scenePath,
     line: null,
     column: null,
     code: null,
@@ -420,7 +493,7 @@ function buildCheckHelperDidNotRunFinding(node: string, property: string): Findi
  * checkNodeProperty already proved the file exists via existsInProject before ever spawning
  * Godot, so reaching this branch means the file is present but unloadable. FILE_NOT_FOUND would
  * send a caller looking for a missing file that is right there. */
-function buildCheckErrorFinding(node: string, message: string): Finding {
+function buildCheckErrorFinding(node: string, message: string, scenePath: string | null): Finding {
   const isMissingNode = message === "no such node";
   return {
     severity: "error",
@@ -428,10 +501,46 @@ function buildCheckErrorFinding(node: string, message: string): Finding {
     message: isMissingNode
       ? `No node at "${node}": property_check.gd could not find it in the instantiated scene.`
       : `property_check.gd could not check node "${node}": ${message}.`,
-    file: null,
+    file: scenePath,
     line: null,
     column: null,
     code: isMissingNode ? "NODE_NOT_FOUND" : "PARSE_FAILED",
+  };
+}
+
+/**
+ * Final review, CRITICAL. `node.get_script()` returns null SILENTLY when a node's script failed
+ * to instantiate — measured live: an unbuilt C# assembly makes Godot print "ERROR: Cannot
+ * instantiate C# script because the associated class could not be found." to stderr, and
+ * `checkNodeProperty` then fell through to ClassDB alone and reported `ok: true, exists: false,
+ * source: "none"` for `Speed`, a real `[Export] float` — a confidently wrong answer to the exact
+ * question this tool exists to answer, for the normal state of a freshly cloned C# project.
+ *
+ * property_check.gd now detects this directly (PackedScene.get_state(), not English error-text
+ * matching — see its own doc comment) and prints `MCP_CHECK_SCRIPT_UNLOADED: <declared path>`
+ * instead of falling through to the not-found path. For a `.cs` script this is exactly P24's
+ * unbuilt-assembly signature, so it reuses `buildAssemblyNotBuiltFinding` verbatim — the SAME
+ * finding `csharp_script_info` already produces on the same project, per the review's explicit
+ * "matching what csharp_script_info already does" requirement, rather than inventing a new
+ * message (or a twelfth error code) for the same underlying cause. A non-`.cs` script reaching
+ * this state is a rarer, different failure (e.g. a GDScript parse error at scene-instantiation
+ * time); PARSE_FAILED matches Minor #5's convention for "the file is present but unusable".
+ */
+function buildCheckScriptUnloadedFinding(node: string, property: string, declaredScriptPath: string): Finding {
+  if (languageForPath(declaredScriptPath) === "csharp") {
+    return buildAssemblyNotBuiltFinding(declaredScriptPath);
+  }
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `The scene declares ${declaredScriptPath} on node "${node}", but it did not load, so ` +
+      `checking "${property}" against it is not possible — whether the property exists has not ` +
+      `been established.`,
+    file: declaredScriptPath,
+    line: null,
+    column: null,
+    code: "PARSE_FAILED",
   };
 }
 
@@ -441,7 +550,7 @@ function buildCheckErrorFinding(node: string, message: string): Finding {
  * by trusting the first of several markers). More than one MCP_CHECK_FOUND is never legitimate:
  * the helper prints exactly one, once, on every real path. Rather than trust `foundMarker[0]`
  * (which a forged, earlier-printed marker would win), treat ambiguity itself as a failure. */
-function buildCheckAmbiguousFinding(node: string, property: string, count: number): Finding {
+function buildCheckAmbiguousFinding(node: string, property: string, count: number, scenePath: string | null): Finding {
   return {
     severity: "error",
     source: "godot",
@@ -449,7 +558,7 @@ function buildCheckAmbiguousFinding(node: string, property: string, count: numbe
       `property_check.gd printed ${count} MCP_CHECK_FOUND markers while checking "${property}" ` +
       `on node "${node}" — expected exactly one. This may indicate a forged marker line (e.g. a ` +
       `newline in an input value) rather than a genuine result, so no verdict can be trusted.`,
-    file: null,
+    file: scenePath,
     line: null,
     column: null,
     code: null,
@@ -458,7 +567,7 @@ function buildCheckAmbiguousFinding(node: string, property: string, count: numbe
 
 /** The helper started and found the node, but never reached MCP_CHECK_DONE — killed or crashed
  * mid-run. Whatever partial evidence arrived must not be read as a completed answer. */
-function buildCheckIncompleteFinding(node: string, property: string): Finding {
+function buildCheckIncompleteFinding(node: string, property: string, scenePath: string | null): Finding {
   return {
     severity: "error",
     source: "godot",
@@ -466,7 +575,7 @@ function buildCheckIncompleteFinding(node: string, property: string): Finding {
       `property_check.gd never reached its MCP_CHECK_DONE marker while checking "${property}" on ` +
       `node "${node}" — the run may have been killed before finishing, so whether the property ` +
       `exists has not been established.`,
-    file: null,
+    file: scenePath,
     line: null,
     column: null,
     code: null,
@@ -475,12 +584,12 @@ function buildCheckIncompleteFinding(node: string, property: string): Finding {
 
 /** A timeout must always explain itself with a finding (Task 1's rule, applied here too), even
  * when every marker up to MCP_CHECK_DONE had already landed before Godot hung on shutdown. */
-function buildCheckTimeoutFinding(node: string, property: string, durationMs: number): Finding {
+function buildCheckTimeoutFinding(node: string, property: string, durationMs: number, scenePath: string | null): Finding {
   return {
     severity: "error",
     source: "godot",
     message: `validate_node_property timed out after ${durationMs}ms checking "${property}" on node "${node}".`,
-    file: null,
+    file: scenePath,
     line: null,
     column: null,
     code: null,
@@ -489,11 +598,15 @@ function buildCheckTimeoutFinding(node: string, property: string, durationMs: nu
 
 /** Parses one MCP_CHECK_FOUND marker value, formatted by property_check.gd as
  * `source|typeId|typeString`, where source is "script", "class", or "none". */
-function parseFound(raw: string): { source: "script" | "class" | "none"; propertyType: string | null } {
-  const [rawSource = "none", , typeName = ""] = raw.split("|");
+function parseFound(raw: string): { source: "script" | "class" | "none"; propertyType: string | null; propertyTypeId: number | null } {
+  const [rawSource = "none", typeIdRaw = "", typeName = ""] = raw.split("|");
   const source: "script" | "class" | "none" =
     rawSource === "script" || rawSource === "class" ? rawSource : "none";
-  return { source, propertyType: source === "none" ? null : typeName || null };
+  return {
+    source,
+    propertyType: source === "none" ? null : typeName || null,
+    propertyTypeId: source === "none" ? null : Number(typeIdRaw) || 0,
+  };
 }
 
 /**
@@ -503,14 +616,23 @@ function parseFound(raw: string): { source: "script" | "class" | "none"; propert
  * not exist on this node" are DIFFERENT answers. A node that could not be found is a failed run
  * (`ok: false`) — reporting it as "property absent" would send a caller hunting for a typo in the
  * wrong name. A property that genuinely does not exist on a node that WAS found is a successful
- * answer (`ok: true`, `exists: false`), not a failure — the question was answered.
+ * answer (`ok: true`, `exists: false`), not a failure — the question was answered. Final review,
+ * CRITICAL adds a THIRD state, distinct from both: the scene declares a script for this node that
+ * did not load (see buildCheckScriptUnloadedFinding) — introspection could not read the script
+ * that would define the property, so the honest answer is "cannot tell", reported as `ok: false`,
+ * never as `exists: false`.
  *
  * As with summariseScriptInfo, every claimed cause rests on positive evidence: the helper never
  * running at all (no MCP_CHECK_NODE), a definite stop before the property question could even be
- * asked (MCP_CHECK_ERROR — scene failed to load, or no such node), and an incomplete run (no
- * MCP_CHECK_DONE) are kept as distinct findings. Markers are read from stderr only, per Phase 2's
- * one-stream rule, and a timeout always gets its own explicit finding — findings already collected
- * before a timeout are preserved, never discarded.
+ * asked (MCP_CHECK_SCRIPT_UNLOADED, or MCP_CHECK_ERROR — scene failed to load, or no such node),
+ * and an incomplete run (no MCP_CHECK_DONE) are kept as distinct findings. Markers are read from
+ * stderr only, per Phase 2's one-stream rule, and a timeout always gets its own explicit finding —
+ * findings already collected before a timeout are preserved, never discarded. Final review, Major
+ * #3: Godot's own ERROR:/WARNING: diagnostics (parseBothStreams) are collected unconditionally
+ * too, the same convention validate.ts and build.ts already follow — this is what makes the
+ * CRITICAL fix's evidence (the "Cannot instantiate C# script" engine error) visible at all, even
+ * though the specific ASSEMBLY_NOT_BUILT finding above is keyed off the more robust
+ * MCP_CHECK_SCRIPT_UNLOADED marker rather than off this English error text.
  */
 export function summarisePropertyCheck(
   result: RunResult,
@@ -520,7 +642,21 @@ export function summarisePropertyCheck(
 ): PropertyCheckReport {
   const findings: Finding[] = [];
 
+  // Major #3: collected unconditionally, ahead of every marker-based branch below, so an engine
+  // diagnostic (e.g. an unrelated script error elsewhere in the scene) is never silently dropped.
+  const engineFindings = parseBothStreams(result);
+  findings.push(...engineFindings);
+  const hasEngineErrors = engineFindings.some((f) => f.severity === "error");
+
+  // Minor #6: echoed by property_check.gd as its very first line (ahead of MCP_CHECK_NODE), so
+  // every finding below can carry a real `file`, matching script_info's `file: scriptPath`
+  // convention. Optional (defaults to null) rather than gating `helperRan` — see the doc comment
+  // on that constant for why MCP_CHECK_NODE, not this, stays the "did the helper run" proof.
+  const sceneMarker = collectMarkers(result.stderr, "MCP_CHECK_SCENE:");
+  const scenePath = sceneMarker.length > 0 ? sceneMarker[0] : null;
+
   const helperRan = collectMarkers(result.stderr, "MCP_CHECK_NODE:").length > 0;
+  const scriptUnloadedMarker = collectMarkers(result.stderr, "MCP_CHECK_SCRIPT_UNLOADED:");
   const errorMarker = collectMarkers(result.stderr, "MCP_CHECK_ERROR:");
   const typeMarker = collectMarkers(result.stderr, "MCP_CHECK_TYPE:");
   const effectiveType = typeMarker.length > 0 ? typeMarker[0] : null;
@@ -530,36 +666,48 @@ export function summarisePropertyCheck(
 
   let source: "script" | "class" | "none" = "none";
   let propertyType: string | null = null;
+  let propertyTypeId: number | null = null;
   let exists = false;
 
   if (!helperRan) {
-    findings.push(buildCheckHelperDidNotRunFinding(node, property));
+    findings.push(buildCheckHelperDidNotRunFinding(node, property, scenePath));
+  } else if (scriptUnloadedMarker.length > 0) {
+    // CRITICAL: never fall through to the found/not-found logic below — the script that would
+    // define this property could not be read at all.
+    findings.push(buildCheckScriptUnloadedFinding(node, property, scriptUnloadedMarker[0]));
   } else if (errorMarker.length > 0) {
-    findings.push(buildCheckErrorFinding(node, errorMarker[0]));
+    findings.push(buildCheckErrorFinding(node, errorMarker[0], scenePath));
   } else if (!done || foundMarker.length === 0) {
     // Either DONE was never reached, or (should not normally happen, but is not trusted blindly)
     // DONE arrived without the helper ever printing its FOUND verdict — both are "incomplete",
     // not "property absent".
-    findings.push(buildCheckIncompleteFinding(node, property));
+    findings.push(buildCheckIncompleteFinding(node, property, scenePath));
   } else if (foundMarker.length > 1) {
     // Review round 1, Major #3: never trust foundMarker[0] when more than one was seen — see
     // buildCheckAmbiguousFinding's doc comment.
-    findings.push(buildCheckAmbiguousFinding(node, property, foundMarker.length));
+    findings.push(buildCheckAmbiguousFinding(node, property, foundMarker.length, scenePath));
   } else {
     const parsed = parseFound(foundMarker[0]);
     source = parsed.source;
     propertyType = parsed.propertyType;
+    propertyTypeId = parsed.propertyTypeId;
     exists = source !== "none";
   }
 
   // A timeout always explains itself, even if every marker including MCP_CHECK_DONE had already
   // arrived before Godot hung on shutdown — timedOut must never be the only signal of failure.
   if (result.timedOut) {
-    findings.push(buildCheckTimeoutFinding(node, property, result.durationMs));
+    findings.push(buildCheckTimeoutFinding(node, property, result.durationMs, scenePath));
   }
 
   const verdictOk =
-    !result.timedOut && helperRan && errorMarker.length === 0 && done && foundMarker.length === 1;
+    !result.timedOut &&
+    helperRan &&
+    scriptUnloadedMarker.length === 0 &&
+    errorMarker.length === 0 &&
+    done &&
+    foundMarker.length === 1 &&
+    !hasEngineErrors;
 
   return {
     ...baseReport(result, command, findings, verdictOk),
@@ -569,14 +717,9 @@ export function summarisePropertyCheck(
     exists,
     source,
     propertyType,
+    propertyTypeId,
     suggestions,
   };
-}
-
-export interface PropertyCheckOptions {
-  timeoutMs?: number;
-  /** Godot binary path; overrides discovery. */
-  binary?: string;
 }
 
 /**
@@ -593,7 +736,7 @@ export async function checkNodeProperty(
   scene: string,
   node: string,
   property: string,
-  opts: PropertyCheckOptions = {}
+  opts: CsharpToolOptions = {}
 ): Promise<PropertyCheckReport> {
   if (!(await existsInProject(projectRoot, scene))) {
     throw new GodotMcpError("FILE_NOT_FOUND", `No such scene: ${scene}.`);
@@ -642,7 +785,10 @@ export function registerCsharpTools(server: McpServer): void {
     {
       description: CSHARP_SCRIPT_INFO_DESCRIPTION,
       inputSchema: {
-        script: z.string().describe(
+        // Final review, Major #2: echoed into script_info.gd's marker stream the same way
+        // node/property are on the sibling tool; rejected here as the first of two independent
+        // defenses (see buildInfoAmbiguousFinding for the second).
+        script: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
           'Script path to introspect, e.g. "res://nodes/Player.gd" or "res://nodes/Player.cs".'
         ),
         project: z.string().optional().describe(
@@ -674,7 +820,11 @@ export function registerCsharpTools(server: McpServer): void {
     {
       description: VALIDATE_NODE_PROPERTY_DESCRIPTION,
       inputSchema: {
-        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        // Now echoed into property_check.gd's marker stream too (MCP_CHECK_SCENE, Minor #6), so
+        // it gets the same newline defense node/property already have.
+        scene: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
+          'Scene path, e.g. "res://scenes/Floor.tscn".'
+        ),
         node: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
           'Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'
         ),

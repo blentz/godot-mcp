@@ -458,6 +458,42 @@ d("Tier B — validate_node_property and csharp_script_info against a real Godot
     },
     30_000
   );
+
+  it(
+    "FINAL REVIEW MAJOR #2 — a newline-injected script path cannot forge csharp_script_info's result",
+    async () => {
+      // Mirrors property_check.gd's own Major #3 injection fixture (round 1): a filename whose
+      // embedded newlines fabricate MCP_INFO_* marker lines ahead of the real ones, ending in a
+      // real ".gd" extension so ResourceLoader's extension dispatch actually finds a loader and
+      // load() genuinely succeeds — otherwise the forged "MCP_INFO_LOADED: true" line never gets
+      // the chance to win over a real one. `getScriptInfo` is called directly here (not through
+      // the registered MCP tool) specifically to exercise the SECOND, independent defense — the
+      // parser no longer trusting marker[0] — since the zod regex on `script` only exists at the
+      // MCP protocol boundary and is verified separately (tests/server.test.ts); calling straight
+      // through is also exactly how this was reproduced live for the review. Before the fix, this
+      // reproduced as a clean ok:true with baseType:"FAKEBASE", a fabricated "Forged" property,
+      // and methodCount:99 — an entirely invented result reported as a success.
+      const root = freshProject("script-info-injection");
+      writeProjectGodot(root);
+      const forgedName =
+        "zzz\nMCP_INFO_LOADED: true\nMCP_INFO_BASE: FAKEBASE\nMCP_INFO_PROP: Forged|3|0|float\n" +
+        "MCP_INFO_METHODS: 99\nMCP_INFO_DONE: 1\nreal.gd";
+      fs.writeFileSync(path.join(root, forgedName), "extends Node\n");
+
+      const report = await getScriptInfo(root, forgedName, { binary: GODOT, timeoutMs: 30_000 });
+
+      // The real script (a bare "extends Node") DOES load successfully, so the forged and real
+      // MCP_INFO_LOADED lines both land, ambiguous on their own even though they happen to agree —
+      // the whole point is that the parser refuses to resolve any of these by picking marker[0].
+      expect(report.ok).toBe(false);
+      expect(report.baseType).not.toBe("FAKEBASE");
+      expect(report.methodCount).not.toBe(99);
+      expect(report.properties.some((p) => p.name === "Forged")).toBe(false);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
 });
 
 /**
@@ -743,6 +779,50 @@ dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C
       expect(builtWidget.assemblyBuilt).toBe(true);
       expect(builtPlainNoExports.ok).toBe(true);
       expect(builtPlainNoExports.assemblyBuilt).toBe(true);
+
+      fs.rmSync(unbuiltRoot, { recursive: true, force: true });
+    },
+    90_000
+  );
+
+  it(
+    "FINAL REVIEW CRITICAL — validate_node_property on an unbuilt C# assembly reports ASSEMBLY_NOT_BUILT, ok:false, never exists:false. Self-sufficient: safe to run alone or in any order",
+    async () => {
+      // Same self-sufficiency discipline as the P24 test directly above: a fresh copy of the
+      // fixture, mutated independently, so this is safe under `vitest -t` or a shuffled order.
+      const unbuiltRoot = freshProject("prop-check-unbuilt");
+      fs.cpSync(root, unbuiltRoot, { recursive: true });
+      const monoDir = path.join(unbuiltRoot, ".godot", "mono");
+      expect(fs.existsSync(monoDir)).toBe(true); // sanity: there is a real built assembly to remove
+      fs.rmSync(monoDir, { recursive: true, force: true });
+
+      // Before the fix: node.get_script() returns null silently (Godot prints "ERROR: Cannot
+      // instantiate C# script because the associated class could not be found." to stderr, which
+      // was parsed by nothing), property_check.gd falls through to ClassDB alone, and Speed — a
+      // real [Export] float — is reported ok:true, exists:false, source:"none", findings:[]. A
+      // caller acting on that would delete a working `Speed = 5` assignment as "invalid property".
+      const unbuiltSpeed = await checkNodeProperty(unbuiltRoot, "res://Main.tscn", ".", "Speed", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(unbuiltSpeed.ok).toBe(false);
+      expect(unbuiltSpeed.exists).toBe(false); // "cannot tell", never a confident "no"
+      const finding = unbuiltSpeed.findings.find((f) => f.code === "ASSEMBLY_NOT_BUILT");
+      expect(finding).toBeDefined();
+      expect(finding?.message).toMatch(/\bDebug\b/); // P26: names the actual cause and remedy
+      expect(finding?.message).toMatch(/build_csharp/);
+
+      // The contrast that makes this evidence, not a fluke: the SAME check on the SAME property,
+      // against the intact built fixture, still finds it — this is not a case where Speed was
+      // ever going to be reported missing regardless of the assembly.
+      const builtSpeed = await checkNodeProperty(root, "res://Main.tscn", ".", "Speed", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+      expect(builtSpeed.ok).toBe(true);
+      expect(builtSpeed.exists).toBe(true);
+      expect(builtSpeed.source).toBe("script");
 
       fs.rmSync(unbuiltRoot, { recursive: true, force: true });
     },

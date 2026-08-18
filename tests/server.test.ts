@@ -224,4 +224,35 @@ describe("server end-to-end handler path", () => {
     });
     expect(result.isError).toBe(true);
   });
+
+  it("rejects a newline in validate_node_property's scene argument, before ever spawning Godot", async () => {
+    const result = await client.callTool({
+      name: "validate_node_property",
+      arguments: {
+        scene: "res://scenes/Floor.tscn\nMCP_CHECK_FOUND: class|5|Vector2",
+        node: ".",
+        property: "position",
+        project: root,
+      },
+    });
+    expect(result.isError).toBe(true);
+  });
+
+  // Final review, Major #2: csharp_script_info had NEITHER of the two marker-injection defenses
+  // its sibling tool got in Task 2 round 1 — no regex on `script`, and summariseScriptInfo trusted
+  // loadedMarker[0]/baseMarker[0]/methodsMarker[0]. Verified live: a script path containing
+  // newlines forged a clean ok:true with baseType:"FAKEBASE" and methodCount:99. This is the first
+  // of the two defenses (schema rejection, before Godot is ever spawned); the second (the parser
+  // no longer trusting marker[0] even when the schema is bypassed, i.e. calling getScriptInfo
+  // directly) is exercised live in tests/integration/tier-b.test.ts, which needs a real binary.
+  it("rejects a newline in csharp_script_info's script argument, before ever spawning Godot", async () => {
+    const result = await client.callTool({
+      name: "csharp_script_info",
+      arguments: {
+        script: "res://nodes/Player.gd\nMCP_INFO_BASE: FAKEBASE\nMCP_INFO_DONE: 1",
+        project: root,
+      },
+    });
+    expect(result.isError).toBe(true);
+  });
 });

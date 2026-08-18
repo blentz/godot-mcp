@@ -346,3 +346,172 @@ describe("summarisePropertyCheck — Major #3: does not trust the first of multi
     expect(r.exists).toBe(true);
   });
 });
+
+// Final review, CRITICAL: node.get_script() returns null silently when a node's script failed to
+// instantiate (measured live: an unbuilt C# assembly). property_check.gd now detects this via
+// PackedScene.get_state() and prints MCP_CHECK_SCRIPT_UNLOADED instead of falling through to the
+// not-found path — these are the parser-level fixture tests; the live reproduction (a real
+// unbuilt project, going from a confidently-wrong ok:true/exists:false to ok:false/
+// ASSEMBLY_NOT_BUILT) is in tests/integration/tier-b.test.ts.
+describe("summarisePropertyCheck — CRITICAL: an unloaded script is 'cannot tell', never 'not found'", () => {
+  it("reports ASSEMBLY_NOT_BUILT, ok:false, exists:false when the scene declares a .cs script that did not load", () => {
+    const text =
+      "MCP_CHECK_SCENE: res://Main.tscn\n" +
+      "MCP_CHECK_NODE: .\n" +
+      "MCP_CHECK_PROP: Speed\n" +
+      "ERROR: Cannot instantiate C# script because the associated class could not be found. Script: 'res://Widget.cs'.\n" +
+      "MCP_CHECK_TYPE: Node2D\n" +
+      "MCP_CHECK_SCRIPT_UNLOADED: res://Widget.cs\n";
+    const r = summarisePropertyCheck(R(text), "godot", ".", "Speed");
+
+    expect(r.ok).toBe(false);
+    expect(r.exists).toBe(false); // "cannot tell" — never a confident "no"
+    const finding = r.findings.find((f) => f.code === "ASSEMBLY_NOT_BUILT");
+    expect(finding).toBeDefined();
+    expect(finding?.file).toBe("res://Widget.cs");
+    // The engine's own diagnostic (Major #3) is surfaced too, not just the derived finding.
+    expect(r.findings.some((f) => /Cannot instantiate C# script/.test(f.message))).toBe(true);
+  });
+
+  it("does NOT report exists:false as a confident 'no' — it never even reaches the found/not-found branch", () => {
+    // Before the fix, this exact stderr (a real unbuilt-project capture, minus the ERROR line
+    // being parsed) fell through to MCP_CHECK_FOUND: none|| and reported ok:true.
+    const text =
+      "MCP_CHECK_SCENE: res://Main.tscn\n" +
+      "MCP_CHECK_NODE: .\n" +
+      "MCP_CHECK_PROP: Speed\n" +
+      "MCP_CHECK_TYPE: Node2D\n" +
+      "MCP_CHECK_SCRIPT_UNLOADED: res://Widget.cs\n";
+    const r = summarisePropertyCheck(R(text), "godot", ".", "Speed");
+    expect(r.ok).toBe(false);
+    expect(r.source).toBe("none"); // default, never asserted as an answer since ok is false
+  });
+
+  it("uses PARSE_FAILED, not ASSEMBLY_NOT_BUILT, when the unloaded script is GDScript, not C#", () => {
+    const text =
+      "MCP_CHECK_SCENE: res://Main.tscn\n" +
+      "MCP_CHECK_NODE: .\n" +
+      "MCP_CHECK_PROP: x\n" +
+      "MCP_CHECK_TYPE: Node2D\n" +
+      "MCP_CHECK_SCRIPT_UNLOADED: res://Broken.gd\n";
+    const r = summarisePropertyCheck(R(text), "godot", ".", "x");
+    expect(r.ok).toBe(false);
+    const finding = r.findings.find((f) => f.code === "PARSE_FAILED");
+    expect(finding).toBeDefined();
+    expect(r.findings.some((f) => f.code === "ASSEMBLY_NOT_BUILT")).toBe(false);
+  });
+});
+
+// Final review, Minor #6: property_check's findings carried file:null throughout; script_info's
+// carry file:scriptPath. MCP_CHECK_SCENE (echoed first by the helper) closes that gap.
+describe("summarisePropertyCheck — Minor #6: findings carry a `file`, matching the sibling tool", () => {
+  it("attributes a NODE_NOT_FOUND finding's `file` to the scene, when MCP_CHECK_SCENE is present", () => {
+    const text = "MCP_CHECK_SCENE: res://Main.tscn\nMCP_CHECK_NODE: Nope\nMCP_CHECK_PROP: x\nMCP_CHECK_ERROR: no such node\n";
+    const r = summarisePropertyCheck(R(text), "godot", "Nope", "x");
+    const finding = r.findings.find((f) => f.code === "NODE_NOT_FOUND");
+    expect(finding?.file).toBe("res://Main.tscn");
+  });
+
+  it("falls back to file:null when MCP_CHECK_SCENE is absent (older fixtures / partial runs)", () => {
+    const text = "MCP_CHECK_NODE: Nope\nMCP_CHECK_PROP: x\nMCP_CHECK_ERROR: no such node\n";
+    const r = summarisePropertyCheck(R(text), "godot", "Nope", "x");
+    const finding = r.findings.find((f) => f.code === "NODE_NOT_FOUND");
+    expect(finding?.file).toBe(null);
+  });
+});
+
+// Final review, Minor #7: parseFound discarded the typeId property_check.gd already prints
+// (source|typeId|typeString) — ScriptMember on the sibling tool carries typeId alongside type.
+describe("summarisePropertyCheck — Minor #7: propertyTypeId is kept, not discarded", () => {
+  it("reports the numeric typeId alongside propertyType for a found property", () => {
+    const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: position\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_FOUND: class|5|Vector2\nMCP_CHECK_DONE: 1\n`;
+    const r = summarisePropertyCheck(R(text), "godot", ".", "position");
+    expect(r.propertyType).toBe("Vector2");
+    expect(r.propertyTypeId).toBe(5);
+  });
+
+  it("reports propertyTypeId as null, matching propertyType, when the property does not exist", () => {
+    const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: nope\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_FOUND: none||\nMCP_CHECK_DONE: 1\n`;
+    const r = summarisePropertyCheck(R(text), "godot", ".", "nope");
+    expect(r.propertyType).toBe(null);
+    expect(r.propertyTypeId).toBe(null);
+  });
+});
+
+// Final review, Major #3: neither new tool parsed Godot's own ERROR:/WARNING: diagnostics,
+// diverging from every established Tier B tool (validate.ts, build.ts both use parseBothStreams).
+describe("summarisePropertyCheck — Major #3: Godot's own diagnostics are surfaced and gate ok", () => {
+  it("surfaces an unrelated engine ERROR line as a finding and reports ok:false, even with complete markers", () => {
+    const text =
+      "MCP_CHECK_NODE: .\n" +
+      "MCP_CHECK_PROP: p\n" +
+      "ERROR: Something else entirely went wrong.\n" +
+      "MCP_CHECK_TYPE: Node2D\n" +
+      "MCP_CHECK_FOUND: script|3|float\n" +
+      "MCP_CHECK_DONE: 1\n";
+    const r = summarisePropertyCheck(R(text), "godot", ".", "p");
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => /Something else entirely went wrong/.test(f.message))).toBe(true);
+  });
+
+  it("does not flip ok:false for a mere WARNING (only error-severity engine findings gate the verdict)", () => {
+    const text =
+      "MCP_CHECK_NODE: .\n" +
+      "MCP_CHECK_PROP: p\n" +
+      "WARNING: something merely noteworthy.\n" +
+      "MCP_CHECK_TYPE: Node2D\n" +
+      "MCP_CHECK_FOUND: script|3|float\n" +
+      "MCP_CHECK_DONE: 1\n";
+    const r = summarisePropertyCheck(R(text), "godot", ".", "p");
+    expect(r.ok).toBe(true);
+  });
+});
+
+describe("summariseScriptInfo — Major #2: does not trust the first of multiple single-value markers", () => {
+  it("fails, rather than reporting a forged verdict, when MCP_INFO_LOADED is printed more than once", () => {
+    const text = "MCP_INFO_PATH: res://x.gd\nMCP_INFO_LOADED: true\nMCP_INFO_LOADED: false\n";
+    const r = summariseScriptInfo(R(text), "godot", "res://x.gd");
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => /MCP_INFO_LOADED/.test(f.message))).toBe(true);
+  });
+
+  it("fails when MCP_INFO_BASE is printed more than once, even if the loaded flag is unambiguous", () => {
+    const text =
+      "MCP_INFO_PATH: res://x.gd\nMCP_INFO_LOADED: true\nMCP_INFO_BASE: FAKEBASE\n" +
+      "MCP_INFO_PROP: Forged|3|0|float\nMCP_INFO_METHODS: 99\nMCP_INFO_DONE: 1\n" +
+      "MCP_INFO_BASE: Node\nMCP_INFO_METHODS: 0\nMCP_INFO_DONE: 1\n";
+    const r = summariseScriptInfo(R(text), "godot", "res://x.gd");
+    expect(r.ok).toBe(false);
+    expect(r.baseType).toBe(null); // neither the forged nor the real value is trusted
+    expect(r.properties).toEqual([]);
+    expect(r.findings.some((f) => /MCP_INFO_BASE/.test(f.message))).toBe(true);
+  });
+
+  it("succeeds normally when every single-value marker is printed exactly once", () => {
+    const text = "MCP_INFO_PATH: res://x.gd\nMCP_INFO_LOADED: true\nMCP_INFO_BASE: Node\nMCP_INFO_METHODS: 1\nMCP_INFO_DONE: 1\n";
+    const r = summariseScriptInfo(R(text), "godot", "res://x.gd");
+    expect(r.ok).toBe(true);
+    expect(r.baseType).toBe("Node");
+  });
+});
+
+describe("summariseScriptInfo — Major #3: Godot's own diagnostics are surfaced and gate ok", () => {
+  it("surfaces a real GDScript parse error as a finding with a line number, not just the generic empty-base-type message", () => {
+    const text =
+      "MCP_INFO_PATH: res://Broken.gd\n" +
+      "SCRIPT ERROR: Parse Error: Expected ')'\n" +
+      "   at: (res://Broken.gd:3)\n" +
+      "MCP_INFO_LOADED: false\n";
+    const r = summariseScriptInfo(R(text), "godot", "res://Broken.gd");
+    expect(r.ok).toBe(false);
+    const parseFinding = r.findings.find((f) => /Parse Error/.test(f.message));
+    expect(parseFinding).toBeDefined();
+    expect(parseFinding?.line).toBe(3);
+  });
+
+  it("does not flip ok:false for a mere WARNING", () => {
+    const text = "MCP_INFO_PATH: res://x.gd\nWARNING: harmless\nMCP_INFO_LOADED: true\nMCP_INFO_BASE: Node\nMCP_INFO_METHODS: 0\nMCP_INFO_DONE: 1\n";
+    const r = summariseScriptInfo(R(text), "godot", "res://x.gd");
+    expect(r.ok).toBe(true);
+  });
+});

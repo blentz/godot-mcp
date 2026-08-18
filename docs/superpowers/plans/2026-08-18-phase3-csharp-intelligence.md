@@ -75,9 +75,14 @@ func _initialize() -> void:
 	# too, and nothing throws. It is the only reliable signal that introspection failed.
 	printerr("MCP_INFO_BASE: ", scr.get_instance_base_type())
 	for d in scr.get_script_property_list():
-		# P23: the first entry is a category header naming the class itself, type 0 (Nil).
-		# Emitting it would invent a property named after the class.
-		if int(d.get("type", 0)) == 0 and String(d.get("name", "")) != "":
+		# P23: the first entry is a category header naming the class itself, type 0 (Nil) with
+		# usage PROPERTY_USAGE_CATEGORY (128). Emitting it would invent a property named after
+		# the class. CORRECTED (final review, Minor #4): `type == 0` alone is over-broad — an
+		# untyped script var (`var loose_var`) is ALSO type 0, but with usage
+		# PROPERTY_USAGE_SCRIPT_VARIABLE (4096) | PROPERTY_USAGE_NIL_IS_VARIANT (131072), a
+		# genuine settable property `type == 0` wrongly discarded. Usage is the only field that
+		# distinguishes the two; the shipped helper filters on usage, not type.
+		if (int(d.get("usage", 0)) & (PROPERTY_USAGE_CATEGORY | PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP)) != 0:
 			continue
 		printerr("MCP_INFO_PROP: ", d.get("name"), "|", d.get("type"), "|", d.get("hint"), "|", type_string(int(d.get("type", 0))))
 	for d in scr.get_script_signal_list():
@@ -229,8 +234,13 @@ func _initialize() -> void:
 			# P23: skip the type-0 category header naming the class. Measured on a real
 			# project: FloorController has NO exports, yet its property list is
 			# ["FloorController"]. Without this filter, asking whether the property
-			# "FloorController" exists on that node answers yes.
-			if int(d.get("type", 0)) == 0:
+			# "FloorController" exists on that node answers yes. CORRECTED (final review,
+			# Minor #4): `type == 0` alone is over-broad — see the identical correction in
+			# script_info.gd above. The shipped helper filters on usage flags
+			# (PROPERTY_USAGE_CATEGORY | PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP), not
+			# type, and applies that filter to the ClassDB side too (the phase's own Critical:
+			# ClassDB group headers like "Transform"/"Visibility" are ALSO type 0).
+			if _is_header(int(d.get("usage", 0))):
 				continue
 			if String(d.get("name", "")) == prop:
 				printerr("MCP_CHECK_FOUND: script|", d.get("type"), "|", type_string(int(d.get("type", 0))))
@@ -246,10 +256,13 @@ func _initialize() -> void:
 		return
 
 	# Not found — offer near names so the caller can see a typo rather than a bare "no".
+	# CORRECTED (final review, Minor #4): the shipped helper filters this pool on usage flags
+	# (see above), not `type == 0`, and applies the same filter to the ClassDB names gathered
+	# below it, which this superseded snippet did not filter at all.
 	var names := []
 	if scr != null:
 		for d in scr.get_script_property_list():
-			if int(d.get("type", 0)) == 0:
+			if _is_header(int(d.get("usage", 0))):
 				continue
 			names.append(String(d.get("name", "")))
 	for d in ClassDB.class_get_property_list(cls, false):

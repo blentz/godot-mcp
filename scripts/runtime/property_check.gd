@@ -21,10 +21,39 @@ func _has_class_prop(cls: String, prop: String) -> Dictionary:
 			return d
 	return {}
 
+# Final review, CRITICAL: node.get_script() returns null SILENTLY when a node's script failed to
+# instantiate — measured live: an unbuilt C# assembly makes Godot print "ERROR: Cannot instantiate
+# C# script because the associated class could not be found." to stderr, and node.get_script() is
+# then null, the exact P24 signature the other tool (script_info.gd) already guards against.
+# Substring-matching that English error text would be fragile across locales/engine versions, so
+# this asks the SCENE ITSELF instead, independent of whether instantiation actually succeeded:
+# PackedScene.get_state() exposes each node's declared "script" property straight from the .tscn
+# data — verified live that this still resolves to a real Script resource with a real
+# resource_path even when the C# assembly backing it is unbuilt (get_state() reads scene data, it
+# does not instantiate anything). If the scene declares a script for this node but
+# node.get_script() came back null, that is positive evidence introspection failed — the same
+# "positive evidence, never absence" rule script_info.gd's P24 handling already follows.
+func _declared_script_path(state, node_path: String) -> String:
+	var target: String = "." if node_path == "." else ("./" + node_path)
+	for i in range(state.get_node_count()):
+		if String(state.get_node_path(i, false)) == target:
+			for j in range(state.get_node_property_count(i)):
+				if String(state.get_node_property_name(i, j)) == "script":
+					var v = state.get_node_property_value(i, j)
+					if v != null:
+						return String(v.resource_path)
+			return ""
+	return ""
+
 func _initialize() -> void:
 	var scene := OS.get_environment("MCP_SCENE")
 	var node_path := OS.get_environment("MCP_NODE")
 	var prop := OS.get_environment("MCP_PROP")
+	# Final review, Minor #6: echoed first so the TS side can attribute every finding in this run
+	# to the scene file being checked — script_info.gd's findings already carry `file: scriptPath`;
+	# this tool's findings carried `file: null` throughout, an inconsistency for a caller writing
+	# one handler across both sibling tools.
+	printerr("MCP_CHECK_SCENE: ", scene)
 	printerr("MCP_CHECK_NODE: ", node_path)
 	printerr("MCP_CHECK_PROP: ", prop)
 
@@ -45,6 +74,16 @@ func _initialize() -> void:
 	printerr("MCP_CHECK_TYPE: ", cls)
 
 	var scr = node.get_script()
+	if scr == null:
+		var declared := _declared_script_path(packed.get_state(), node_path)
+		if declared != "":
+			# The scene says this node HAS a script, but it did not load — never fall through to
+			# reporting the property "not found"; that would be a confidently wrong answer.
+			printerr("MCP_CHECK_SCRIPT_UNLOADED: ", declared)
+			root.free()
+			quit()
+			return
+
 	if scr != null:
 		for d in scr.get_script_property_list():
 			# P23 + review Critical/Major#2: skip category/group/subgroup headers, but NOT a
