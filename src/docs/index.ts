@@ -194,10 +194,19 @@ export async function buildDocsIndex(
   const files = await walkClassXmlFiles(cacheDir);
   const classCount = files.length;
 
-  await fs.promises.writeFile(
-    path.join(cacheDir, BUILT_MARKER),
-    JSON.stringify({ classCount, builtAt: new Date().toISOString() }, null, 2)
-  );
+  // Only mark the cache built when it actually holds classes. Writing the marker unconditionally
+  // made a poisoned cache PERMANENT: one doctool run that exits 0 and emits nothing (a partial
+  // write, a full disk, a binary that is not really Godot) leaves an empty directory stamped as
+  // built, and isDocsIndexBuilt then short-circuits every later lookup forever — so
+  // `godot_class_doc Node2D` returns `FILE_NOT_FOUND: No such class "Node2D"` on a perfectly good
+  // Godot install, with nothing short of manually deleting the cache to recover. An unmarked empty
+  // directory simply gets rebuilt on the next call, which is the correct failure mode.
+  if (classCount > 0) {
+    await fs.promises.writeFile(
+      path.join(cacheDir, BUILT_MARKER),
+      JSON.stringify({ classCount, builtAt: new Date().toISOString() }, null, 2)
+    );
+  }
 
   return { dir: cacheDir, classCount };
 }
