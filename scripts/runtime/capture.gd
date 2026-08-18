@@ -14,12 +14,20 @@ func _initialize() -> void:
 	var scene_path := OS.get_environment("MCP_SCENE")
 	printerr("MCP_SHOT_SCENE: ", scene_path)
 	var packed = load(scene_path)
+	# Review round 1, Major #1/#2: a load/instantiate failure gets its OWN marker name
+	# (MCP_SHOT_LOADERR), never the same name a later save_png failure uses. `scene_path` is the one
+	# value here a caller controls, and it is echoed verbatim into MCP_SHOT_SCENE above — a forged
+	# marker embedded in it (or reproduced again by Godot's own "Resource file not found: <path>"
+	# error text) can land anywhere in the stream, including a spot that makes it LOOK like a later,
+	# successful marker. A distinct name for "load/instantiate genuinely failed" is what lets the
+	# summariser trust the fact by NAME rather than by position, regardless of what forged content
+	# precedes it.
 	if packed == null:
-		printerr("MCP_SHOT_ERROR: scene failed to load")
+		printerr("MCP_SHOT_LOADERR: scene failed to load")
 		return
 	var inst = packed.instantiate()
 	if inst == null:
-		printerr("MCP_SHOT_ERROR: scene failed to instantiate")
+		printerr("MCP_SHOT_LOADERR: scene failed to instantiate")
 		return
 	# P27: THE trap. A SceneTree script replaces the main loop, so without this the root has no
 	# children and every capture is a correctly-sized, non-null, cleanly-written blank PNG with
@@ -44,6 +52,10 @@ func _process(_delta: float) -> bool:
 		printerr("MCP_SHOT_NULL: image is null")
 		return true
 	printerr("MCP_SHOT_SIZE: ", img.get_width(), "x", img.get_height())
+	# Review round 1, Minor #5: sampled every 8th pixel on both axes — 1-in-64 of the image, not
+	# exhaustive. A small amount of content (a thin UI line, a single sprite) can legitimately land
+	# entirely between sample points and report as a single colour. See ScreenshotReport's doc
+	# comment on distinctColors/dominantColor/looksBlank for the caller-facing side of this.
 	var counts := {}
 	for y in range(0, img.get_height(), 8):
 		for x in range(0, img.get_width(), 8):
@@ -59,7 +71,9 @@ func _process(_delta: float) -> bool:
 	var out := OS.get_environment("MCP_OUT")
 	var err := img.save_png(out)
 	if err != OK:
-		printerr("MCP_SHOT_ERROR: save_png failed with ", err)
+		# Distinct name from MCP_SHOT_LOADERR above — this is a save failure AFTER a genuine render,
+		# never to be confused with (or reported as) a load failure. See that marker's comment.
+		printerr("MCP_SHOT_SAVEERR: save_png failed with ", err)
 		return true
 	printerr("MCP_SHOT_WROTE: ", out)
 	printerr("MCP_SHOT_DONE: ", _n)

@@ -1,5 +1,5 @@
 import type { RunResult } from "../cli/process.js";
-import { parseBothStreams, type Finding } from "../cli/parse.js";
+import { parseBothStreams, parseGodotOutput, type Finding } from "../cli/parse.js";
 import { collectMarkers } from "../cli/markers.js";
 import { baseReport, type ToolReport } from "./report.js";
 
@@ -14,7 +14,11 @@ import { baseReport, type ToolReport } from "./report.js";
  *   succeeds — correctly-sized, non-null image, clean PNG, exit 0, solid black at frame 0 / solid
  *   `4c4c4c` after. Every available signal reads as success. capture.gd's MCP_SHOT_LOADED marker
  *   (printed only after a real `add_child`) is what this summariser treats as proof the scene was
- *   genuinely instantiated, not merely that *some* frame was captured.
+ *   genuinely instantiated — not merely that *some* frame was captured, and (review round 1, Minor
+ *   #4) not merely that the marker was PRINTED: the child count it carries must be >= 1. A live
+ *   control run with `add_child` deleted prints `MCP_SHOT_LOADED: 0` and otherwise completes a
+ *   fully clean, DONE-terminated capture — the count is the only thing in that stream that tells
+ *   the two apart, so it is now a load-bearing check, not a discarded value.
  * - P29 (the distinction that matters most): a null viewport texture (MCP_SHOT_NULL) is the ONLY
  *   reliable proof rendering failed. A legitimately empty scene with a working display renders a
  *   perfectly valid single-colour image, so `looksBlank` — derived from `distinctColors === 1` — is
@@ -24,13 +28,36 @@ import { baseReport, type ToolReport } from "./report.js";
  *   helper's first, unconditional line) is itself the detection signal for DISPLAY_REQUIRED — there
  *   is nothing else to go on when the helper never started.
  *
- * Marker anchoring: `scene_path` (echoed verbatim into MCP_SHOT_SCENE, the very first line) is the
- * one value in this stream a caller controls, so any forged marker line it could inject can only
- * ever land BEFORE the genuine MCP_SHOT_LOADED line — printed only after a real `add_child`, whose
- * value (a child count) is never attacker-controlled. Same reasoning `summariseScriptInfo` in
- * csharp.ts uses for MCP_INFO_LOADED. Every marker that can only legitimately appear after loading
- * succeeded (SIZE/COLORS/NULL/WROTE/DONE, and a save_png failure ERROR) is read only from the text
- * at or after that anchor line, never from the full stream.
+ * Review round 1, Major #1/#2: an EARLIER version of this file anchored on the first
+ * `MCP_SHOT_LOADED` line and trusted everything after it, on the theory that `scene_path` (the one
+ * value here a caller controls, echoed verbatim into MCP_SHOT_SCENE, the very first line) could only
+ * forge markers BEFORE a genuine LOADED. That reasoning does not hold when the load ITSELF fails:
+ * there is then no genuine LOADED line at all, so a forged one becomes the anchor, and everything
+ * after it — including a later, genuine `MCP_SHOT_LOADERR: scene failed to load` — gets misread as
+ * post-render output. Live-reproduced: a forged `scene_path` value produced `width: 1920,
+ * outPath: "/tmp/forged.png", imageWritten: true` for a run that loaded nothing. Fixed two ways,
+ * not one:
+ *   1. capture.gd now gives a load/instantiate failure its own marker NAME (MCP_SHOT_LOADERR),
+ *      never reusing the name a later save_png failure uses (MCP_SHOT_SAVEERR). A marker's identity,
+ *      not its position, is what tells cause apart from effect — `MCP_SHOT_LOADERR` anywhere in the
+ *      stream is checked FIRST and is authoritative regardless of what forged "success" markers
+ *      precede or follow it (and live testing confirms a corrupted `scene_path` — which is exactly
+ *      what carries any forged content — also corrupts the real `load()` call, so this marker is
+ *      never merely theoretical evidence: it is always genuinely printed on this attack path).
+ *   2. More than one `MCP_SHOT_LOADED` occurrence is treated as ambiguous and fails outright
+ *      (mirrors `summariseScriptInfo`'s `buildInfoAmbiguousFinding` in csharp.ts) — ported here as a
+ *      second, independent defense rather than relying on (1) alone.
+ *
+ * Review round 1, Major #3: a benign, RECOVERED display-driver error (e.g. `ERROR: X11 Display is
+ * not available` immediately followed by a successful Wayland fallback — measured live, an ordinary
+ * Wayland-only Linux desktop with `DISPLAY` unset) used to flip `ok` to false even though the
+ * capture that followed was genuine and complete. The fix is positional, not a whitelist of error
+ * text (never match on "X11"/"Wayland" strings): an engine error at or after the first helper marker
+ * (MCP_SHOT_SCENE) is a real runtime failure and always flips the verdict, preserving Phase 3's
+ * fail-safe convention where it is meaningful; an engine error strictly BEFORE it is startup/driver
+ * diagnostics and is reported as a finding but does not by itself flip `ok` — provided the run went
+ * on to reach MCP_SHOT_DONE. A run that never reaches DONE still fails regardless of any of this,
+ * which is what keeps a genuine no-display run (P30) failing correctly.
  *
  * Markers are read from stderr only (capture.gd emits every one via printerr(), per Phase 2's
  * one-stream rule for marker/diagnostic correlation), and the run is trusted complete only when
@@ -42,9 +69,21 @@ export interface ScreenshotReport extends ToolReport {
   outPath: string | null;
   width: number | null;
   height: number | null;
+  /** The frame actually captured, taken from MCP_SHOT_DONE (capture.gd's own post-P28-clamp count)
+   * — review round 1, Minor #6: NOT an echo of the caller's request. A `frame: 0` request is clamped
+   * to 1 by the helper (P28), so echoing the request back would report `frame: 0` for an image that
+   * was actually captured at frame 1. Falls back to the clamped request only when DONE was never
+   * seen, i.e. no capture is known to have completed at all. */
   frame: number;
   imageWritten: boolean;
+  /**
+   * Sampled every 8th pixel on both axes by capture.gd — 1-in-64 of the image, not exhaustive
+   * (review round 1, Minor #5). A caller should read this as a sampled estimate: an image with a
+   * small amount of content (a thin UI line, a lone sprite) can legitimately land entirely between
+   * sample points and report as a single colour.
+   */
   distinctColors: number | null;
+  /** Sampled the same way as `distinctColors` — see that field's doc comment. */
   dominantColor: string | null;
   /** Signal only, per P29 — a single distinct colour is exactly what a legitimately empty scene
    * with a working display renders. Never used to compute `ok`. */
@@ -77,22 +116,15 @@ function buildDisplayRequiredFinding(scenePath: string, reason: "no-markers" | "
   };
 }
 
-/** The helper started (MCP_SHOT_SCENE was printed) but never reached MCP_SHOT_LOADED — either
- * `load()` or `instantiate()` failed (capture.gd prints MCP_SHOT_ERROR and returns before ever
- * calling `add_child`), or it crashed for some other reason before getting there. Both are kept
- * distinct from "no display" (buildDisplayRequiredFinding's "no-markers" case): the helper
- * demonstrably ran here, so nothing about this points at the renderer or display. */
-function buildSceneNotLoadedFinding(scenePath: string, errorMarker: string | null): Finding {
-  const message =
-    errorMarker !== null
-      ? `capture.gd could not load ${scenePath}: ${errorMarker}.`
-      : `capture.gd started for ${scenePath} (MCP_SHOT_SCENE was printed) but never printed ` +
-        `MCP_SHOT_LOADED — it may have crashed before finishing add_child(). Whether the scene ` +
-        `would have loaded has not been established.`;
+/** Review round 1, Major #1/#2: the TRUE cause of a load/instantiate failure, read from the
+ * genuinely-named MCP_SHOT_LOADERR marker — never inferred from a later marker's position, which is
+ * exactly the vector that let a forged anchor invert this into "rendered but could not write the
+ * PNG" (Major #2's live reproduction). */
+function buildLoadFailedFinding(scenePath: string, loadErrMessage: string): Finding {
   return {
     severity: "error",
     source: "godot",
-    message,
+    message: `capture.gd could not load ${scenePath}: ${loadErrMessage}.`,
     file: scenePath,
     line: null,
     column: null,
@@ -100,9 +132,66 @@ function buildSceneNotLoadedFinding(scenePath: string, errorMarker: string | nul
   };
 }
 
-/** Read from the trusted (post-anchor) region only: `save_png` returning a non-OK error after a
- * real render — a distinct failure from a null texture, since rendering demonstrably worked and
- * only the write to disk failed. */
+/** The helper started (MCP_SHOT_SCENE was printed) but reached neither MCP_SHOT_LOADED nor
+ * MCP_SHOT_LOADERR — crashed for some other reason before either outcome was established. */
+function buildCrashedBeforeLoadFinding(scenePath: string): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `capture.gd started for ${scenePath} (MCP_SHOT_SCENE was printed) but never printed ` +
+      `MCP_SHOT_LOADED or MCP_SHOT_LOADERR — it may have crashed before either outcome was ` +
+      `established. Whether the scene would have loaded has not been established.`,
+    file: scenePath,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+/** Review round 1, Minor #4: MCP_SHOT_LOADED was printed, but its own child-count value is < 1 —
+ * the P27 signature (the scene never actually entered the tree) surviving as far as this marker
+ * despite being genuinely printed. Live-reproduced: a control run with `add_child` deleted prints
+ * `MCP_SHOT_LOADED: 0` and otherwise completes a fully clean, DONE-terminated capture of a blank
+ * viewport. Treated as a full failure, not a partial success — none of the render data that follows
+ * in the stream is trustworthy scene content when the scene was never in the tree to begin with. */
+function buildP27RegressionFinding(scenePath: string, childCount: number): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `capture.gd printed MCP_SHOT_LOADED: ${childCount} for ${scenePath} — the scene was not ` +
+      `actually added to the tree (P27's exact regression signature: get_root() has no children). ` +
+      `Any capture that follows in this stream is of a blank viewport, not the scene's real content.`,
+    file: scenePath,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+/** Review round 1, Major #1: more than one occurrence of a marker that should appear exactly once
+ * is never legitimate — positive evidence of a forged marker line rather than a genuine result.
+ * Ported from csharp.ts's buildInfoAmbiguousFinding/buildCheckAmbiguousFinding: treat ambiguity
+ * itself as a failure rather than trusting index 0. */
+function buildAmbiguousFinding(scenePath: string, markerName: string, count: number): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `capture.gd printed ${count} ${markerName} markers for ${scenePath} — expected exactly one. ` +
+      `This may indicate a forged marker line rather than a genuine result, so no verdict can be ` +
+      `trusted.`,
+    file: scenePath,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+/** Read only from the trusted (post-anchor) region: `save_png` returning a non-OK error after a
+ * real render — distinct BY NAME (MCP_SHOT_SAVEERR, never MCP_SHOT_LOADERR) from a load failure,
+ * since rendering demonstrably worked here and only the write to disk failed. */
 function buildSaveFailedFinding(scenePath: string, outPath: string | null, errorMarker: string): Finding {
   return {
     severity: "error",
@@ -154,12 +243,16 @@ function parseSize(raw: string): { width: number | null; height: number | null }
   return { width: Number(m[1]), height: Number(m[2]) };
 }
 
-/** Parses one MCP_SHOT_COLORS marker value, formatted by capture.gd as `count|dominantHex`. */
+/** Parses one MCP_SHOT_COLORS marker value, formatted by capture.gd as `count|dominantHex`.
+ * Review round 1, Minor #6: `Number("")` is `0` and passes `Number.isFinite`, so a malformed count
+ * (e.g. an empty one) used to silently read as "zero distinct colours" rather than "unknown" —
+ * validated against `/^\d+$/` instead, so anything that is not genuinely a non-negative integer
+ * comes back `null`. */
 function parseColors(raw: string): { distinctColors: number | null; dominantColor: string | null } {
   const [countRaw, dominant] = raw.split("|");
-  const count = Number(countRaw);
+  const distinctColors = countRaw !== undefined && /^\d+$/.test(countRaw) ? Number(countRaw) : null;
   return {
-    distinctColors: Number.isFinite(count) ? count : null,
+    distinctColors,
     dominantColor: dominant && dominant.length > 0 ? dominant : null,
   };
 }
@@ -174,20 +267,25 @@ export function summariseScreenshot(
 
   // Every other Tier B tool parses Godot's own ERROR:/WARNING: diagnostics unconditionally, ahead
   // of any marker-based branch — an unrelated engine error printed anywhere during the run must
-  // never be silently dropped just because capture.gd's own markers looked clean.
+  // never be silently dropped just because capture.gd's own markers looked clean. This is the
+  // complete, unfiltered set; the positional split below (Major #3) only decides which subset is
+  // allowed to flip `ok`, it never hides anything from `findings`.
   const engineFindings = parseBothStreams(result);
   findings.push(...engineFindings);
-  const hasEngineErrors = engineFindings.some((f) => f.severity === "error");
+
+  // Review round 1, Major #3: positional, not text-matched. An engine error at or after the first
+  // helper marker (MCP_SHOT_SCENE) is a real runtime failure; one strictly before it is startup/
+  // driver diagnostics (e.g. a recovered "X11 Display is not available" immediately followed by a
+  // working Wayland fallback) and must not by itself fail an otherwise-genuine, DONE-terminated
+  // capture. Godot's stdout-only failures (P16) predate any helper marker by construction — the
+  // script cannot have run yet — so stdout errors are always fatal, same as before.
+  const sceneLineMatch = /^MCP_SHOT_SCENE:.*$/m.exec(result.stderr);
+  const postMarkerStderr = sceneLineMatch ? result.stderr.slice(sceneLineMatch.index) : result.stderr;
+  const hasFatalEngineErrors =
+    parseGodotOutput(result.stdout).some((f) => f.severity === "error") ||
+    parseGodotOutput(postMarkerStderr).some((f) => f.severity === "error");
 
   const helperRan = collectMarkers(result.stderr, "MCP_SHOT_SCENE:").length > 0;
-
-  // Anchor: the genuine MCP_SHOT_LOADED line, printed only after a real add_child() with a value
-  // (a child count) that is never attacker-controlled. A forged marker injected via `scene_path`
-  // can only land BEFORE this line, so everything read below is sliced from here onward — the same
-  // defense summariseScriptInfo uses for MCP_INFO_LOADED.
-  const loadedLineMatch = /^MCP_SHOT_LOADED:.*$/m.exec(result.stderr);
-  const loaded = loadedLineMatch !== null;
-  const trusted = loadedLineMatch ? result.stderr.slice(loadedLineMatch.index) : "";
 
   let width: number | null = null;
   let height: number | null = null;
@@ -196,6 +294,7 @@ export function summariseScreenshot(
   let outPath: string | null = null;
   let imageWritten = false;
   let done = false;
+  let capturedFrame: number | null = null;
   let displayAvailable = true;
 
   if (!helperRan) {
@@ -203,39 +302,83 @@ export function summariseScreenshot(
     // _initialize, which is what an unavailable display looks like.
     displayAvailable = false;
     findings.push(buildDisplayRequiredFinding(scenePath, "no-markers"));
-  } else if (!loaded) {
-    // Helper started but load()/instantiate() failed (or it crashed before add_child). This is NOT
-    // a display problem — the helper demonstrably ran — so displayAvailable is left at its default.
-    const errorMarker = collectMarkers(result.stderr, "MCP_SHOT_ERROR:");
-    findings.push(buildSceneNotLoadedFinding(scenePath, errorMarker[0] ?? null));
   } else {
-    const nullMarker = collectMarkers(trusted, "MCP_SHOT_NULL:");
-    if (nullMarker.length > 0) {
-      // P29: the only reliable proof of a rendering failure.
-      displayAvailable = false;
-      findings.push(buildDisplayRequiredFinding(scenePath, "null-texture"));
-    } else {
-      const sizeMarker = collectMarkers(trusted, "MCP_SHOT_SIZE:");
-      if (sizeMarker.length > 0) {
-        ({ width, height } = parseSize(sizeMarker[0]));
-      }
-      const colorsMarker = collectMarkers(trusted, "MCP_SHOT_COLORS:");
-      if (colorsMarker.length > 0) {
-        ({ distinctColors, dominantColor } = parseColors(colorsMarker[0]));
-      }
-      const wroteMarker = collectMarkers(trusted, "MCP_SHOT_WROTE:");
-      imageWritten = wroteMarker.length > 0;
-      outPath = wroteMarker.length > 0 ? wroteMarker[0] : null;
-      done = collectMarkers(trusted, "MCP_SHOT_DONE:").length > 0;
+    // Major #1/#2: MCP_SHOT_LOADERR is checked by NAME, across the full stream, before anything
+    // anchored on MCP_SHOT_LOADED's position is trusted — this is what stays correct even when a
+    // forged LOADED line exists and there is no genuine one to compare it against.
+    const loadErrMarker = collectMarkers(result.stderr, "MCP_SHOT_LOADERR:");
+    const loadedMarker = collectMarkers(result.stderr, "MCP_SHOT_LOADED:");
 
-      // A post-anchor MCP_SHOT_ERROR is capture.gd's save_png-failed path — rendering succeeded but
-      // the write to disk did not. Distinct from the pre-anchor load/instantiate failure above.
-      const saveErrorMarker = collectMarkers(trusted, "MCP_SHOT_ERROR:");
-      if (saveErrorMarker.length > 0) {
-        findings.push(buildSaveFailedFinding(scenePath, outPath, saveErrorMarker[0]));
-      }
-      if (!done) {
-        findings.push(buildIncompleteFinding(scenePath));
+    if (loadErrMarker.length > 0) {
+      findings.push(buildLoadFailedFinding(scenePath, loadErrMarker[0]));
+    } else if (loadedMarker.length > 1) {
+      // Major #1's ported second defense: ambiguity itself is a failure, regardless of what either
+      // value says.
+      findings.push(buildAmbiguousFinding(scenePath, "MCP_SHOT_LOADED", loadedMarker.length));
+    } else if (loadedMarker.length === 0) {
+      findings.push(buildCrashedBeforeLoadFinding(scenePath));
+    } else {
+      const childCount = Number(loadedMarker[0]);
+      if (!(Number.isFinite(childCount) && childCount >= 1)) {
+        // Minor #4 / P27 regression guard: LOADED was printed, but the tree it describes is empty.
+        findings.push(buildP27RegressionFinding(scenePath, Number.isFinite(childCount) ? childCount : 0));
+      } else {
+        // Exactly one genuine, non-regressed MCP_SHOT_LOADED — safe to anchor on its line and trust
+        // everything from here on as this run's own render output, not forged content that could
+        // only ever have landed earlier (inside the single MCP_SHOT_SCENE echo of scene_path).
+        const loadedLineMatch = /^MCP_SHOT_LOADED:.*$/m.exec(result.stderr) as RegExpExecArray;
+        const trusted = result.stderr.slice(loadedLineMatch.index);
+
+        const nullMarker = collectMarkers(trusted, "MCP_SHOT_NULL:");
+        if (nullMarker.length > 0) {
+          // P29: the only reliable proof of a rendering failure.
+          displayAvailable = false;
+          findings.push(buildDisplayRequiredFinding(scenePath, "null-texture"));
+        } else {
+          const sizeMarker = collectMarkers(trusted, "MCP_SHOT_SIZE:");
+          const colorsMarker = collectMarkers(trusted, "MCP_SHOT_COLORS:");
+          const wroteMarker = collectMarkers(trusted, "MCP_SHOT_WROTE:");
+          const doneMarker = collectMarkers(trusted, "MCP_SHOT_DONE:");
+
+          if (sizeMarker.length > 1 || colorsMarker.length > 1 || wroteMarker.length > 1 || doneMarker.length > 1) {
+            let name: string;
+            let count: number;
+            if (sizeMarker.length > 1) {
+              name = "MCP_SHOT_SIZE";
+              count = sizeMarker.length;
+            } else if (colorsMarker.length > 1) {
+              name = "MCP_SHOT_COLORS";
+              count = colorsMarker.length;
+            } else if (wroteMarker.length > 1) {
+              name = "MCP_SHOT_WROTE";
+              count = wroteMarker.length;
+            } else {
+              name = "MCP_SHOT_DONE";
+              count = doneMarker.length;
+            }
+            findings.push(buildAmbiguousFinding(scenePath, name, count));
+          } else {
+            if (sizeMarker.length > 0) ({ width, height } = parseSize(sizeMarker[0]));
+            if (colorsMarker.length > 0) ({ distinctColors, dominantColor } = parseColors(colorsMarker[0]));
+            imageWritten = wroteMarker.length > 0;
+            outPath = wroteMarker.length > 0 ? wroteMarker[0] : null;
+            done = doneMarker.length > 0;
+            if (done) {
+              const n = Number(doneMarker[0]);
+              capturedFrame = Number.isFinite(n) ? n : null;
+            }
+
+            // A post-anchor MCP_SHOT_SAVEERR is capture.gd's save_png-failed path — rendering
+            // succeeded but the write to disk did not. Distinct BY NAME from a load failure.
+            const saveErrMarker = collectMarkers(trusted, "MCP_SHOT_SAVEERR:");
+            if (saveErrMarker.length > 0) {
+              findings.push(buildSaveFailedFinding(scenePath, outPath, saveErrMarker[0]));
+            }
+            if (!done) {
+              findings.push(buildIncompleteFinding(scenePath));
+            }
+          }
+        }
       }
     }
   }
@@ -255,11 +398,10 @@ export function summariseScreenshot(
   const verdictOk =
     !result.timedOut &&
     helperRan &&
-    loaded &&
     displayAvailable &&
     done &&
     imageWritten &&
-    !hasEngineErrors;
+    !hasFatalEngineErrors;
 
   return {
     ...baseReport(result, command, findings, verdictOk),
@@ -267,7 +409,7 @@ export function summariseScreenshot(
     outPath,
     width,
     height,
-    frame,
+    frame: capturedFrame ?? Math.max(1, frame),
     imageWritten,
     distinctColors,
     dominantColor,
