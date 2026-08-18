@@ -69,4 +69,32 @@ describe("ensureExtResource", () => {
     expect(out.indexOf("res://b.cs")).toBeGreaterThan(out.indexOf("res://a.gd"));
     expect(out.indexOf("res://b.cs")).toBeLessThan(out.indexOf("[node"));
   });
+
+  it("does not increment load_steps when an existing ext_resource is reused", () => {
+    const blocks = parseSceneFile(SCENE);
+    ensureExtResource(blocks, { type: "Script", path: "res://a.gd" });
+    expect(getAttr(blocks.find((b) => b.type === "gd_scene")!, "load_steps")).toBe("2");
+  });
+
+  it("inserts correctly into a scene with no existing ext_resource blocks", () => {
+    const NO_EXT = `[gd_scene load_steps=1 format=3]
+
+[node name="Root" type="Node2D"]
+`;
+    const blocks = parseSceneFile(NO_EXT);
+    const id = ensureExtResource(blocks, { type: "Script", path: "res://b.cs" });
+    const out = serializeSceneFile(blocks);
+    expect(out).toContain(`[ext_resource type="Script" path="res://b.cs" id="${id}"]`);
+    expect(out.indexOf("res://b.cs")).toBeLessThan(out.indexOf("[node"));
+    expect(getAttr(blocks.find((b) => b.type === "gd_scene")!, "load_steps")).toBe("2");
+  });
+
+  it("inserts correctly into a scene with no node blocks at all", () => {
+    const NO_NODES = `[gd_scene load_steps=1 format=3]\n`;
+    const blocks = parseSceneFile(NO_NODES);
+    const id = ensureExtResource(blocks, { type: "Script", path: "res://b.cs" });
+    const out = serializeSceneFile(blocks);
+    expect(out).toContain(`[ext_resource type="Script" path="res://b.cs" id="${id}"]`);
+    expect(getAttr(blocks.find((b) => b.type === "gd_scene")!, "load_steps")).toBe("2");
+  });
 });
