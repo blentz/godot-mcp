@@ -86,6 +86,9 @@ Measured before planning Phase 2, on the same Godot 4.7 mono binary and .NET 10.
 | P16 | Which stream carries a Godot error | **SPLIT — both must be read** | `Error: Can't run project: no main scene defined in the project.` is printed to **stdout**, while `ERROR: Failed to instantiate an autoload …`, `SCRIPT ERROR:` and `SHADER ERROR:` go to **stderr**. A tool reading only stderr reports a project that never started as a clean run. Verified by capturing the two streams to separate files. |
 | P17 | Shader error location, headless vs windowed | **DIFFERS** | Windowed emits `at: (null) (res://bad.gdshader:4)`; headless emits `at: (null) (:3)` — an empty file portion with a valid line. Since shader checking runs headless by design, a parser that requires a path before the colon discards the only location information available. |
 
+| P18 | doctool output layout | **NESTED, not flat** | `--doctool <dir>` writes `<dir>/doc/classes/*.xml` PLUS per-module and per-platform `<dir>/**/doc_classes/*.xml`. A flat read of one directory finds only part of the API. Verified against a real 4.7 binary: a recursive walk yields 1037 class files. |
+| P19 | UID resave has no CLI flag | **Requires `--editor`** | There is no command-line flag that resaves resources to refresh `.uid` sidecars, and a bare `--script` run cannot write them. `--headless --editor --quit-after N` does, because the sidecars are written by editor-side import. Measured while building `update_project_uids`. |
+
 ### Design consequences
 
 1. **`get_debug_output` must parse BOTH stdout and stderr, and the exit code is not a substitute for either.** P15 is the sharpest finding
