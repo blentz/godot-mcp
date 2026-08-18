@@ -54,6 +54,7 @@ const EXPECTED_TOOLS = [
   "search_classes",
   "update_project_uids",
   "export_mesh_library",
+  "csharp_script_info",
 ];
 
 /**
