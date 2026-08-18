@@ -6,8 +6,8 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit",
-    "test": "tsc --noEmit && vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "test": "npm run typecheck && vitest run",
     "start": "node dist/server.js"
   },
   "dependencies": {

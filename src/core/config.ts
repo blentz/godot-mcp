@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export function parseVersionString(s: string): { version: string; isMono: boolean } {
+/**
+ * Parse a `godot --version` line. `version` is null when the binary printed nothing usable, so
+ * "no version" stays distinguishable from a version that happens to be an empty string —
+ * callers report it as "unknown" rather than as a real, blank answer.
+ */
+export function parseVersionString(s: string): { version: string | null; isMono: boolean } {
   const version = s.trim();
+  if (version === "") return { version: null, isMono: false };
   return { version, isMono: version.includes(".mono.") };
 }
 

@@ -9,6 +9,16 @@ function isInside(root: string, candidate: string): boolean {
 export function resolveInProject(projectRoot: string, p: string): string {
   const root = path.resolve(projectRoot);
   const stripped = p.startsWith("res://") ? p.slice("res://".length) : p;
+
+  // An empty path (either "" or a bare "res://") names no file. Resolving it used to yield the
+  // project directory itself, so a caller that lost a path silently operated on the root.
+  if (stripped === "") {
+    throw new GodotMcpError(
+      "FILE_NOT_FOUND",
+      `An empty path does not name a file in ${root}. Pass a path such as "res://scenes/Floor.tscn".`
+    );
+  }
+
   const abs = path.isAbsolute(stripped) ? path.resolve(stripped) : path.resolve(root, stripped);
 
   if (!isInside(root, abs)) {

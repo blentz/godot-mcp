@@ -22,6 +22,11 @@ describe("parseVersionString", () => {
   it("trims surrounding whitespace and newlines", () => {
     expect(parseVersionString("  4.7.stable.mono.official.x \n").isMono).toBe(true);
   });
+
+  it("reports a null version for empty output, not an empty string", () => {
+    expect(parseVersionString("")).toEqual({ version: null, isMono: false });
+    expect(parseVersionString("  \n ")).toEqual({ version: null, isMono: false });
+  });
 });
 
 describe("filesystem discovery", () => {

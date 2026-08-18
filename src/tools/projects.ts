@@ -100,7 +100,10 @@ export function registerProjectTools(server: McpServer): void {
   server.registerTool(
     "get_project_info",
     {
-      description: "Report a project's name, main scene, feature tags, and file counts by kind.",
+      description:
+        "Report a project's name, main scene, feature tags, and file counts by kind. `features` is " +
+        'the raw Godot literal as stored in project.godot, e.g. PackedStringArray("4.7", "C#"), not ' +
+        "a parsed list.",
       inputSchema: { project: z.string().optional() },
     },
     async ({ project }) => {

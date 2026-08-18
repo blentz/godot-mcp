@@ -29,6 +29,21 @@ describe("resolveInProject", () => {
   it("rejects a sibling directory sharing a name prefix", () => {
     expect(() => resolveInProject(ROOT, "/home/user/game-backup/x.tscn")).toThrow(GodotMcpError);
   });
+
+  it("rejects an empty path rather than returning the project directory", () => {
+    for (const empty of ["", "res://"]) {
+      const error = (() => {
+        try {
+          resolveInProject(ROOT, empty);
+          return null;
+        } catch (e) {
+          return e;
+        }
+      })();
+      expect(error, `resolveInProject(root, ${JSON.stringify(empty)})`).toBeInstanceOf(GodotMcpError);
+      expect((error as GodotMcpError).code).toBe("FILE_NOT_FOUND");
+    }
+  });
 });
 
 describe("toResPath", () => {

@@ -9,8 +9,11 @@ export function registerNodeMoveTools(server: McpServer): void {
     "rename_node",
     {
       description:
-        "Rename a node, updating every reference to it: descendant parent paths, signal connections, and " +
-        'NodePath("…") properties.',
+        "Rename a node, rewriting the references it can: descendant `parent` paths, signal connection " +
+        '`from`/`to`, and relative NodePath("…") properties including subnames such as ' +
+        'NodePath("Walls/Brick:position"). NOT rewritten: [editable path="…"] overrides of instanced ' +
+        'scenes, and absolute NodePath("/root/…") values, which address the live scene tree rather ' +
+        "than this file. Check those by hand if the scene uses them.",
       inputSchema: {
         scene: z.string(),
         node: z.string(),
@@ -36,10 +39,13 @@ export function registerNodeMoveTools(server: McpServer): void {
     "reparent_node",
     {
       description:
-        "Move a node and its whole subtree under a different parent, rewriting descendant paths, signal " +
-        'connections, and NodePath("…") properties, and reordering the file so parents precede children. ' +
-        "Refuses to move the scene root, to move a node into its own descendant, or to collide with an " +
-        "existing sibling name.",
+        "Move a node and its whole subtree under a different parent, rewriting descendant `parent` paths, " +
+        'signal connection `from`/`to`, and relative NodePath("…") properties including subnames such as ' +
+        'NodePath("Walls/Brick:position"), and reordering the file so parents precede children. NOT ' +
+        'rewritten: [editable path="…"] overrides of instanced scenes, and absolute NodePath("/root/…") ' +
+        "values, which address the live scene tree rather than this file; check those by hand if the " +
+        "scene uses them. Refuses to move the scene root, to move a node into its own descendant, or to " +
+        "collide with an existing sibling name.",
       inputSchema: {
         scene: z.string(),
         node: z.string(),

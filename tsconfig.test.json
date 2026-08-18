@@ -1,0 +1,13 @@
+{
+  // Type-checks the tests as well as the sources. tsconfig.json cannot do this itself: it sets
+  // rootDir to src and emits declarations for the published build, so widening its `include`
+  // would drag tests into dist. This config emits nothing and exists purely for `tsc --noEmit`.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "rootDir": ".",
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
+}
