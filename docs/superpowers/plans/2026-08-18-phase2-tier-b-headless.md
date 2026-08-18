@@ -1112,3 +1112,72 @@ npm test
 git add src/cli/process.ts tests/cli/process.test.ts
 git commit -m "fix(cli): resolve on exit and kill the process group, so a grandchild cannot defeat the timeout"
 ```
+
+---
+
+## Task 11: Group-kill must not pre-empt the stdio grace window
+
+**Added 2026-08-18, from the fix wave's scoped re-review.**
+
+Task 10 added a 200ms stdio grace window so a fast writer racing the event loop is not truncated. The final fix wave then added a group-kill on the NORMAL exit path (to stop grandchildren leaking), and it fires synchronously on `exit` — **before** that window. The two changes now contradict each other.
+
+Measured by the re-reviewer, three runs each:
+
+```
+runProcess("bash", ["-c", "(sleep 0.1; echo LATE_OUTPUT) & exit 0"])
+  pre-fix  → stdout "LATE_OUTPUT\n"
+  post-fix → stdout ""
+```
+
+Output that arrives inside the very window the comment says exists to catch it is now killed instead. In a server whose purpose is turning process output into findings, silently dropping output is the wrong failure.
+
+Both properties are obtainable; they just need ordering. Wait the grace window, collecting whatever arrives, and group-kill after it.
+
+**Files:**
+- Modify: `src/cli/process.ts`
+- Test: `tests/cli/process.test.ts`
+
+**Interfaces:** unchanged.
+
+- [ ] **Step 1: Write the failing test**
+
+```ts
+it("captures grandchild output written inside the grace window, then reaps the group", async () => {
+  const marker = `LATE_${Date.now()}`;
+  const r = await runProcess("bash", ["-c", `(sleep 0.1; echo ${marker}) & exit 0`], { timeoutMs: 5000 });
+  expect(r.stdout).toContain(marker);          // regression guard: this passed before the fix wave
+  expect(r.timedOut).toBe(false);
+  await new Promise((res) => setTimeout(res, 300));
+  // and nothing survives afterwards — the leak fix must still hold
+  const survivors = await runProcess("bash", ["-c", `pgrep -f "sleep 0.1" | wc -l`], { timeoutMs: 5000 });
+  expect(Number(survivors.stdout.trim())).toBe(0);
+});
+
+it("does not wait the grace window when nothing more is coming", async () => {
+  const t0 = Date.now();
+  await runProcess("sh", ["-c", "echo quick"], { timeoutMs: 5000 });
+  expect(Date.now() - t0).toBeLessThan(1500);
+});
+```
+
+- [ ] **Step 2: Run and watch the first fail**
+
+Run: `npx vitest run tests/cli/process.test.ts`
+Expected: FAIL — the marker is missing, because the group is killed before the grandchild writes.
+
+- [ ] **Step 3: Implement**
+
+On the normal exit path, start the grace window first and group-kill when it elapses, rather than killing synchronously on `exit`. The timeout path is unchanged: there, killing immediately is the whole point.
+
+While here, correct the comment on the grace constant. The re-reviewer established that what makes 200ms safe is pipe backpressure — a child cannot outrun the reader, so the residual is bounded by one 64KB pipe buffer — not the size of the number. The current wording invites someone to "tune" a constant that is not doing the work.
+
+- [ ] **Step 4: Verify both properties together**
+
+Run `npm test` both with and without `GODOT_TEST_BINARY`, and confirm no `zenity` or `sleep` survivors after the suite.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/cli/process.ts tests/cli/process.test.ts
+git commit -m "fix(cli): grace window before group-kill, so late output is captured and nothing leaks"
+```
