@@ -94,47 +94,72 @@ export interface ShaderCheckReport {
   findings: Finding[];
 }
 
+const SHADER_MARKER_RE = /^MCP_SHADER_CHECK: (.+)$/;
+const SHADER_HEADLINE_RE = /^SHADER ERROR: /;
+
+function collectMarkers(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split("\n")) {
+    const m = line.match(SHADER_MARKER_RE);
+    if (m) out.push(m[1]);
+  }
+  return out;
+}
+
+/**
+ * Walk stderr's lines in their real, on-disk order — the one order this function can actually
+ * trust — tracking the most recently printed `MCP_SHADER_CHECK:` marker, and record which marker
+ * most recently preceded each `SHADER ERROR:` headline, in the order those headlines appear.
+ *
+ * This is only sound because check_shaders.gd prints its marker via `printerr()`, landing it on
+ * the SAME stream as the error it precedes. Fix round 1 of this tool tried to correlate a marker
+ * printed on stdout against an error on stderr — two independently-buffered strings with no
+ * shared timestamp — and that is not an approximation problem, it's an impossible one: verified
+ * against real Godot, "good shader then bad shader" attributed the error to the GOOD one. Putting
+ * both lines on one stream turns "which marker most recently preceded this error" from a guess
+ * into a plain linear scan.
+ */
+function correlateWithinStderr(stderr: string): Array<string | null> {
+  const attributions: Array<string | null> = [];
+  let lastMarker: string | null = null;
+  for (const line of stderr.split("\n")) {
+    const markerMatch = line.match(SHADER_MARKER_RE);
+    if (markerMatch) {
+      lastMarker = markerMatch[1];
+      continue;
+    }
+    if (SHADER_HEADLINE_RE.test(line)) {
+      attributions.push(lastMarker);
+    }
+  }
+  return attributions;
+}
+
 /**
  * Pure, testable summary of a check_shaders.gd run.
  *
- * P16: the helper's `MCP_SHADER_CHECK: <path>` markers print to stdout while the engine's
- * `SHADER ERROR:` diagnostics land on stderr, so both streams are parsed and merged.
+ * P16: the helper's `MCP_SHADER_CHECK: <path>` markers and the engine's `SHADER ERROR:`
+ * diagnostics both land on stderr (see correlateWithinStderr for why that placement matters);
+ * `checked` is still collected from both streams so a marker printed to stdout — as an older
+ * build of the helper script did, and as the still-supported test fixture below exercises —
+ * is not silently dropped.
  *
  * P17: a headless shader error omits the file entirely — `at: (null) (:3)` — so parseGodotOutput
  * hands back `file: null` for it. Left alone, a report of "line 3, no file" is nearly useless on
- * a project with thirty shaders, so a null-file shader finding is attributed to the shader whose
- * marker most plausibly precedes it.
- *
- * The catch: a RunResult's stdout and stderr are two SEPARATE strings with no shared timestamp,
- * so the true chronological interleaving between "which marker had most recently printed" and
- * "when did this error land on the other stream" cannot be reconstructed exactly from them alone.
- * What IS known for certain: check_shaders.gd checks shaders strictly in the order `checked`
- * lists them, and any resulting engine errors preserve that same relative order in stderr — so
- * the N null-file shader findings are some subsequence of `checked`, in order. Absent further
- * information, the safest assumption is that a run with mostly-clean shaders and a handful of
- * failures has those failures trailing the ones already confirmed clean, so unresolved findings
- * are aligned against the END of `checked`, walking forward from `checked.length - N`. This is
- * exact whenever every failure really is among the most recently checked shaders (in particular,
- * always exact for a single trailing failure); it is only an approximation if failures are
- * interleaved with later successes, which — lacking real interleaving data — no pure function
- * over a RunResult can resolve exactly.
+ * a project with thirty shaders, so a null-file shader finding is attributed to the marker that
+ * most recently preceded it within stderr.
  */
 export function summariseShaderCheck(result: RunResult): ShaderCheckReport {
-  const checked: string[] = [];
-  for (const line of result.stdout.split("\n")) {
-    const m = line.match(/^MCP_SHADER_CHECK: (.+)$/);
-    if (m) checked.push(m[1]);
-  }
+  const checked = [...collectMarkers(result.stdout), ...collectMarkers(result.stderr)];
+  const attributions = correlateWithinStderr(result.stderr);
 
   const rawFindings = [...parseGodotOutput(result.stdout), ...parseGodotOutput(result.stderr)];
-  const unresolved = rawFindings.filter((f) => f.source === "shader" && f.file === null).length;
-  let cursor = Math.max(0, checked.length - unresolved);
-
+  let shaderIdx = 0;
   const findings = rawFindings.map((f) => {
-    if (f.source !== "shader" || f.file !== null) return f;
-    const file = checked[cursor] ?? null;
-    cursor++;
-    return { ...f, file };
+    if (f.source !== "shader") return f;
+    const idx = shaderIdx++;
+    if (f.file !== null) return f;
+    return { ...f, file: attributions[idx] ?? null };
   });
 
   const hasErrors = findings.some((f) => f.severity === "error");

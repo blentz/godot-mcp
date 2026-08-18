@@ -2,11 +2,17 @@ extends SceneTree
 
 # Loading a shader is not enough to compile it — assigning it to a ShaderMaterial is.
 # Compilation errors then arrive on stderr in the form parseGodotOutput understands.
+#
+# The MCP_SHADER_CHECK marker is printed with printerr(), NOT print(), so it lands on the SAME
+# stream (stderr) as any SHADER ERROR that shader goes on to produce. Two separately-buffered
+# streams (stdout for the marker, stderr for the error) carry no shared ordering a caller could
+# reconstruct afterwards — putting both on one stream is what makes "the most recently printed
+# marker before this error" a question that can actually be answered.
 func _initialize() -> void:
 	var found := 0
 	for p in _all_shaders("res://"):
 		found += 1
-		print("MCP_SHADER_CHECK: ", p)
+		printerr("MCP_SHADER_CHECK: ", p)
 		var sh: Shader = load(p)
 		if sh == null:
 			printerr("SHADER ERROR: could not load shader")

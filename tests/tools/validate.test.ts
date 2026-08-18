@@ -24,20 +24,38 @@ describe("summariseShaderCheck", () => {
     expect(out.checked).toEqual([]);
   });
 
-  // Correlation trap: P17 says headless shader errors omit the file entirely
+  // Correlation trap, fix round 1: P17 says headless shader errors omit the file entirely
   // (`at: (null) (:3)`), so parseGodotOutput hands back `file: null` here — unlike the fixture
-  // above, which used an explicit path and needed no correlation at all. Two shaders are
-  // checked; only the SECOND fails. A naive "finding[0] maps to checked[0]" implementation
-  // would misattribute the error to the FIRST (clean) shader. It must land on the second.
-  it("attributes a headless (file-less) shader error to the shader that actually caused it, not the first one checked", () => {
+  // above, which used an explicit path and needed no correlation at all. The FIRST attempt at
+  // this correlation put markers on stdout and errors on stderr and picked entries off the tail
+  // of `checked` — which happened to satisfy a single-trailing-failure fixture, but real Godot
+  // proved it wrong: "good shader then bad shader" attributed the error to the GOOD one. The
+  // fix moved the marker onto the SAME stream (stderr) as the error, via printerr(), so ordering
+  // within one string is real rather than reconstructed. This fixture interleaves markers and
+  // errors within `stderr` the way the real helper script actually emits them — a clean shader's
+  // marker with NO following error, then two broken shaders each with their own error
+  // immediately after their own marker — and cannot pass under a cross-stream (stdout-marker)
+  // scheme at all, since stdout carries no markers here.
+  it("attributes each stderr-interleaved shader error to the marker that actually preceded it, not by position in `checked`", () => {
     const out = summariseShaderCheck({
-      stdout: "MCP_SHADER_CHECK: res://good.gdshader\nMCP_SHADER_CHECK: res://broken.gdshader\nMCP_SHADER_TOTAL: 2\n",
-      stderr: "SHADER ERROR: Expected ',' or ')' after argument.\n          at: (null) (:4)\n",
+      stdout: "",
+      stderr: [
+        "MCP_SHADER_CHECK: res://good.gdshader",
+        "MCP_SHADER_CHECK: res://bad1.gdshader",
+        "SHADER ERROR: Expected ',' or ')' after argument.",
+        "          at: (null) (:4)",
+        "MCP_SHADER_CHECK: res://bad2.gdshader",
+        "SHADER ERROR: Unexpected token: identifier.",
+        "          at: (null) (:7)",
+        "",
+      ].join("\n"),
       exitCode: 0, timedOut: false, durationMs: 500,
     });
     expect(out.ok).toBe(false);
-    expect(out.findings).toHaveLength(1);
-    expect(out.findings[0]).toMatchObject({ file: "res://broken.gdshader", line: 4 });
+    expect(out.checked).toEqual(["res://good.gdshader", "res://bad1.gdshader", "res://bad2.gdshader"]);
+    expect(out.findings).toHaveLength(2);
+    expect(out.findings[0]).toMatchObject({ file: "res://bad1.gdshader", line: 4 });
+    expect(out.findings[1]).toMatchObject({ file: "res://bad2.gdshader", line: 7 });
   });
 });
 
@@ -146,14 +164,38 @@ describe("checkShaders", () => {
     expect(report.ok).toBe(true);
   });
 
-  it("reports a broken shader with a correlated file and line", async () => {
+  it("reports a broken shader with a correlated file and line, marker and error both on stderr", async () => {
     const { checkShaders } = await import("../../src/tools/validate.js");
-    const stdout = "MCP_SHADER_CHECK: res://ok.gdshader\nMCP_SHADER_CHECK: res://bad.gdshader\nMCP_SHADER_TOTAL: 2";
-    const stderr = "SHADER ERROR: Expected \\',\\' or \\')\\' after argument.\n          at: (null) (:3)";
-    const binary = writeFakeGodot(root, `echo "${stdout}"\necho "${stderr}" 1>&2\nexit 0`);
+    // Mirrors the real helper script's actual output shape post-fix-round-1: MCP_SHADER_CHECK
+    // now prints via printerr(), so both the marker and the error it precedes land on stderr,
+    // in that order, in the same stream.
+    const stderrScript =
+      "MCP_SHADER_CHECK: res://ok.gdshader\n" +
+      "MCP_SHADER_CHECK: res://bad.gdshader\n" +
+      "SHADER ERROR: Expected \\',\\' or \\')\\' after argument.\n" +
+      "          at: (null) (:3)";
+    const binary = writeFakeGodot(root, `printf '%b' "${stderrScript}" 1>&2\nexit 0`);
     const report = await checkShaders(root, { binary });
     expect(report.ok).toBe(false);
     expect(report.checked).toEqual(["res://ok.gdshader", "res://bad.gdshader"]);
     expect(report.findings[0]).toMatchObject({ file: "res://bad.gdshader", line: 3 });
+  });
+
+  it("attributes two broken shaders each to their own file, good-then-bad-then-bad", async () => {
+    const { checkShaders } = await import("../../src/tools/validate.js");
+    const stderrScript =
+      "MCP_SHADER_CHECK: res://good.gdshader\n" +
+      "MCP_SHADER_CHECK: res://bad1.gdshader\n" +
+      "SHADER ERROR: Expected token.\n" +
+      "          at: (null) (:5)\n" +
+      "MCP_SHADER_CHECK: res://bad2.gdshader\n" +
+      "SHADER ERROR: Unexpected identifier.\n" +
+      "          at: (null) (:9)";
+    const binary = writeFakeGodot(root, `printf '%b' "${stderrScript}" 1>&2\nexit 0`);
+    const report = await checkShaders(root, { binary });
+    expect(report.ok).toBe(false);
+    expect(report.findings).toHaveLength(2);
+    expect(report.findings[0]).toMatchObject({ file: "res://bad1.gdshader", line: 5 });
+    expect(report.findings[1]).toMatchObject({ file: "res://bad2.gdshader", line: 9 });
   });
 });
