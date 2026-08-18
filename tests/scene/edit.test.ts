@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseSceneFile, serializeSceneFile, getAttr, entriesOf } from "../../src/scene/model.js";
+import { parseSceneFile, serializeSceneFile, entriesOf } from "../../src/scene/model.js";
 import { makeNodeBlock, insertNodeBlock, removeNodeAndDescendants } from "../../src/scene/edit.js";
 import { buildNodeTree } from "../../src/scene/tree.js";
 

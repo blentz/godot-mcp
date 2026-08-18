@@ -74,3 +74,30 @@ describe("resolveExtResource", () => {
     expect(resolveExtResource(parseSceneFile(SCENE), "9_nope")).toBe(null);
   });
 });
+
+describe("instance attribute reading", () => {
+  it("resolves an instance whose ExtResource id is quoted, via getAttr not raw attrs", () => {
+    const blocks = parseSceneFile(
+      `[gd_scene format=3]\n\n[ext_resource type="PackedScene" path="res://a.tscn" id="1_a"]\n\n[node name="Root" type="Node2D"]\n\n[node name="Inst" parent="." instance=ExtResource("1_a")]\n`
+    );
+    const inst = buildNodeTree(blocks).find((n) => n.name === "Inst")!;
+    expect(inst.instancePath).toBe("res://a.tscn");
+    expect(inst.type).toBe(null);
+  });
+});
+
+describe("descendantsOf edge cases", () => {
+  it("descendantsOf('.') returns every non-root node", () => {
+    const blocks = parseSceneFile(
+      `[gd_scene format=3]\n\n[node name="R" type="Node2D"]\n\n[node name="A" type="Node2D" parent="."]\n\n[node name="B" type="Node2D" parent="A"]\n`
+    );
+    expect(descendantsOf(buildNodeTree(blocks), ".").map((n) => n.path)).toEqual(["A", "A/B"]);
+  });
+
+  it("descendantsOf does not match a sibling sharing a name prefix", () => {
+    const blocks = parseSceneFile(
+      `[gd_scene format=3]\n\n[node name="R" type="Node2D"]\n\n[node name="Wall" type="Node2D" parent="."]\n\n[node name="Walls" type="Node2D" parent="."]\n\n[node name="Brick" type="Node2D" parent="Walls"]\n`
+    );
+    expect(descendantsOf(buildNodeTree(blocks), "Wall")).toEqual([]);
+  });
+});

@@ -33,7 +33,7 @@ export interface SceneBlock {
   lineEnding?: "\n" | "\r\n";
 }
 
-type EntryItem = Extract<SceneItem, { kind: "entry" }>;
+export type EntryItem = Extract<SceneItem, { kind: "entry" }>;
 
 function isEntry(item: SceneItem): item is EntryItem {
   return item.kind === "entry";
@@ -358,13 +358,14 @@ export function getEntry(block: SceneBlock, key: string): string | undefined {
 }
 
 /**
- * Read a block's entries, in document order, excluding raw (blank/comment) lines. The returned
- * array is fresh — pushing or splicing it never affects the block, unlike the old `.entries`
- * field — but each element is the very object stored in `block.items`, so a caller that mutates
- * an element's `value` in place (as `rewriteNodeReferences` does) still writes through to the
- * block, exactly as mutating `.entries[i].value` used to.
+ * Read a block's entries, in document order, excluding raw (blank/comment) lines.
+ *
+ * **Aliasing contract:** The returned array is fresh (pushing or splicing it never affects
+ * the block), but each element is the very object stored in `block.items` (so a caller that
+ * mutates an element in place, as `rewriteNodeReferences` does, still writes through to the
+ * block). This asymmetry is deliberate: the array is disposable, the elements are live.
  */
-export function entriesOf(block: SceneBlock): Array<{ key: string; sep: string; value: string }> {
+export function entriesOf(block: SceneBlock): EntryItem[] {
   return block.items.filter(isEntry);
 }
 

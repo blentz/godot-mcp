@@ -37,7 +37,7 @@ export function buildNodeTree(blocks: SceneBlock[]): SceneNode[] {
     const parent = getAttr(block, "parent");
     const path = parent === null ? "." : joinNodePath(parent, name);
 
-    const instanceEntry = getEntry(block, "instance") ?? block.attrs.instance ?? "";
+    const instanceEntry = getEntry(block, "instance") ?? getAttr(block, "instance") ?? "";
     const idMatch = INSTANCE.exec(instanceEntry);
     const instancePath = idMatch ? resolveExtResource(blocks, idMatch[1]) : null;
 

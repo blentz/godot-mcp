@@ -373,7 +373,7 @@ describe("ordered items model", () => {
 
   it("entriesOf returns a fresh array that does not alias block state", () => {
     const [block] = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n`);
-    entriesOf(block).push({ key: "ghost", sep: " = ", value: "1" });
+    entriesOf(block).push({ kind: "entry", key: "ghost", sep: " = ", value: "1" });
     expect(entriesOf(block).map((e) => e.key)).toEqual(["x"]);
   });
 
@@ -401,5 +401,26 @@ describe("ordered items model", () => {
   it("makeBlock produces a block that serializes to just its heading", () => {
     const block = makeBlock({ type: "ext_resource", attrs: { type: quote("Script"), path: quote("res://a.gd") } });
     expect(serializeSceneFile([block])).toBe('[ext_resource type="Script" path="res://a.gd"]');
+  });
+});
+
+describe("entriesOf aliasing contract", () => {
+  it("entriesOf's declared type matches what it returns — items carry their kind tag", () => {
+    const [block] = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n`);
+    const [entry] = entriesOf(block);
+    expect(entry.kind).toBe("entry");
+    expect(JSON.parse(JSON.stringify(entry))).toEqual({ kind: "entry", key: "x", sep: " = ", value: "1" });
+  });
+
+  it("entriesOf returns live elements, which rewriteNodeReferences depends on", () => {
+    const [block] = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n`);
+    entriesOf(block)[0].value = "2";
+    expect(getEntry(block, "x")).toBe("2");
+  });
+
+  it("entriesOf returns a fresh array, so pushing to it does not add an entry", () => {
+    const [block] = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n`);
+    entriesOf(block).push({ kind: "entry", key: "ghost", sep: " = ", value: "1" });
+    expect(entriesOf(block).map((e) => e.key)).toEqual(["x"]);
   });
 });
