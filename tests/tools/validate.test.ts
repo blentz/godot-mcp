@@ -57,6 +57,51 @@ describe("summariseShaderCheck", () => {
     expect(out.findings[0]).toMatchObject({ file: "res://bad1.gdshader", line: 4 });
     expect(out.findings[1]).toMatchObject({ file: "res://bad2.gdshader", line: 7 });
   });
+
+  /**
+   * The latent re-creation of the Task 7 bug. The previous shape built rawFindings from
+   * stdout+stderr but attributions from stderr ONLY, then joined them on the running index of
+   * shader findings — so one shader finding arriving on stdout consumed attributions[0] and shifted
+   * every later attribution by one. It could not fire in practice only because Godot happens to
+   * print SHADER ERROR: to stderr; a latent bug whose absence rests on a happenstance of the
+   * engine is asleep, not fixed. This fixture puts a shader finding on stdout deliberately.
+   */
+  it("does not let a shader finding on stdout shift the stderr attributions by one", () => {
+    const out = summariseShaderCheck({
+      stdout: "SHADER ERROR: something from the other stream\n          at: (null) (:1)\n",
+      stderr: [
+        "MCP_SHADER_CHECK: res://good.gdshader",
+        "MCP_SHADER_CHECK: res://bad1.gdshader",
+        "SHADER ERROR: Expected ',' or ')' after argument.",
+        "          at: (null) (:4)",
+        "MCP_SHADER_CHECK: res://bad2.gdshader",
+        "SHADER ERROR: Unexpected token: identifier.",
+        "          at: (null) (:7)",
+        "",
+      ].join("\n"),
+      exitCode: 0, timedOut: false, durationMs: 500,
+    });
+    // The stdout finding belongs to no marker — cross-stream ordering carries no information — so
+    // it stays unattributed rather than stealing bad1's marker.
+    expect(out.findings[0]).toMatchObject({ file: null, line: 1 });
+    // …and crucially, the two stderr findings keep their OWN markers.
+    expect(out.findings[1]).toMatchObject({ file: "res://bad1.gdshader", line: 4 });
+    expect(out.findings[2]).toMatchObject({ file: "res://bad2.gdshader", line: 7 });
+  });
+
+  it("keeps a non-shader stderr error unattributed even when markers are in flight", () => {
+    const out = summariseShaderCheck({
+      stdout: "",
+      stderr: [
+        "MCP_SHADER_CHECK: res://a.gdshader",
+        "ERROR: Failed to instantiate an autoload, script is not a tool script.",
+        "",
+      ].join("\n"),
+      exitCode: 0, timedOut: false, durationMs: 100,
+    });
+    expect(out.ok).toBe(false);
+    expect(out.findings[0]).toMatchObject({ source: "godot", file: null });
+  });
 });
 
 describe("filterFindingsForFile", () => {
