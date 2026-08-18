@@ -333,3 +333,15 @@ inconsistently; findings named `buildFindings` in exactly one place; `StopResult
 cannot write one handler across the set. Real, and not fixed here because a consistency refactor during a
 correctness fix wave is how regressions arrive. It needs its own small plan before Phase 3 adds two more
 tools to the same surface.
+
+---
+
+## Status: all deferred items resolved (2026-08-18)
+
+The result-shape drift named above was closed by Phase 2b
+(`docs/superpowers/plans/2026-08-18-phase2b-debt-paydown.md`), along with two duplicated helpers. Three
+items were reclassified as deliberate decisions rather than debts: POSIX-only process groups, the 200ms
+stdio grace window, and the integration fixture's SDK pin. Phase 2b also found and closed one further
+defect — `summariseRun` discarding findings on timeout.
+
+Nothing in this record is outstanding.
