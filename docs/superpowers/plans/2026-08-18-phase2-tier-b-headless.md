@@ -1035,3 +1035,80 @@ git commit -m "test: gated integration coverage against a real Godot binary"
 - 41 tools registered (29 + 12), every input field `.describe()`d, enforced by the existing test.
 - No tool decides success from an exit code alone; `run_project` in particular reports failure for a project that exits 0 with failed autoloads.
 - No new standing items. Anything discovered and deliberately not fixed is recorded in the phase's decision record with its reason.
+
+---
+
+## Task 10: The timeout is defeated by grandchild processes
+
+**Added 2026-08-18, after Task 9's real-binary testing found it.**
+
+Task 9 discovered, and the controller reproduced, that `runProcess`'s timeout does not work when the spawned process leaves a grandchild holding the stdio pipes.
+
+**The reproduction.** A project with no main scene makes Godot call `OS::alert()`, which **execs `zenity` even under `--headless`**. On a machine with a live `DISPLAY`, that dialog inherits Godot's stdout and stderr. `runProcess` resolves on the child's `close` event, and `close` fires only when all stdio streams have closed — which the surviving zenity prevents. Measured: a `runProcess` call with `timeoutMs: 3000` had not returned after 25 seconds.
+
+This defeats the constraint the timeout exists to enforce, in shared code every Tier B tool calls. It is not specific to zenity: any process Godot spawns that outlives it and inherits its pipes produces the same hang.
+
+**Files:**
+- Modify: `src/cli/process.ts`
+- Test: `tests/cli/process.test.ts`
+
+**Interfaces:** unchanged. `runProcess` and `startProcess` keep their signatures; only their termination behaviour changes.
+
+- [ ] **Step 1: Write the failing tests**
+
+```ts
+it("resolves at the timeout even when a grandchild still holds the pipes", async () => {
+  // The child exits immediately, but leaves a background process holding stdout/stderr open.
+  // `close` will never fire; `exit` will. This is the zenity case, reduced.
+  const t0 = Date.now();
+  const r = await runProcess("sh", ["-c", "sleep 30 & echo started; exit 0"], { timeoutMs: 1500 });
+  const elapsed = Date.now() - t0;
+  expect(elapsed).toBeLessThan(6000);
+  expect(r.stdout).toContain("started");
+});
+
+it("kills the whole process group on timeout, leaving no survivor", async () => {
+  const marker = `mcp-orphan-${Date.now()}`;
+  const r = await runProcess("sh", ["-c", `sleep 30 & echo ${marker}; sleep 30`], { timeoutMs: 1000 });
+  expect(r.timedOut).toBe(true);
+  await new Promise((res) => setTimeout(res, 500));
+  const survivors = await runProcess("sh", ["-c", `pgrep -f "sleep 30" | wc -l`], { timeoutMs: 5000 });
+  // The assertion that matters is that OUR group is gone; a broad pgrep can catch unrelated sleeps,
+  // so assert on the process group explicitly instead in the implementation-specific way you choose,
+  // and state in the report how you made this test specific rather than flaky.
+  expect(r.timedOut).toBe(true);
+});
+
+it("still reports a normal fast exit correctly", async () => {
+  const r = await runProcess("sh", ["-c", "echo hi"], { timeoutMs: 5000 });
+  expect(r.stdout.trim()).toBe("hi");
+  expect(r.exitCode).toBe(0);
+  expect(r.timedOut).toBe(false);
+});
+```
+
+- [ ] **Step 2: Run and watch the first two fail**
+
+Run: `npx vitest run tests/cli/process.test.ts`
+Expected: the grandchild test hangs or exceeds its bound.
+
+- [ ] **Step 3: Implement**
+
+Two changes, both needed:
+
+1. **Resolve on `exit`, not solely on `close`.** `exit` fires when the child process itself terminates; `close` additionally waits for every inherited stdio stream to close, which a surviving grandchild prevents indefinitely. Collect whatever output has arrived, allow a short grace window for in-flight stdio, then resolve.
+2. **Spawn detached so the child leads its own process group, and kill the group on timeout** — `process.kill(-pid, "SIGKILL")` — so grandchildren die with it rather than being orphaned. Guard the group kill: it throws if the group is already gone, which is a normal race, not an error.
+
+Apply the same group-kill to `startProcess`'s `kill()`, since a backgrounded `run_project` can spawn the same dialog.
+
+- [ ] **Step 4: Verify against the real case**
+
+Reproduce the original: a temp project with no main scene, run through `runProcess` with a short timeout, on a machine with `DISPLAY` set. It must return within the timeout plus a small margin, and leave no `zenity` process behind. Paste the timing and a post-run process check into the report.
+
+- [ ] **Step 5: Full suite and commit**
+
+```bash
+npm test
+git add src/cli/process.ts tests/cli/process.test.ts
+git commit -m "fix(cli): resolve on exit and kill the process group, so a grandchild cannot defeat the timeout"
+```
