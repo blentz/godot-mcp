@@ -50,6 +50,10 @@ const EXPECTED_TOOLS = [
   "get_debug_output",
   "validate_script",
   "check_shaders",
+  "godot_class_doc",
+  "search_classes",
+  "update_project_uids",
+  "export_mesh_library",
 ];
 
 /**
