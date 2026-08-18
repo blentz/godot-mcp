@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RunResult, ProcessHandle } from "../cli/process.js";
 import { runProcess, startProcess } from "../cli/process.js";
-import { parseGodotOutput, type Finding } from "../cli/parse.js";
+import { parseBothStreams, type Finding } from "../cli/parse.js";
 import { requireGodot, godotArgs } from "../cli/godot.js";
 import { GodotMcpError } from "../core/errors.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
@@ -33,7 +33,7 @@ export function summariseRun(result: RunResult): RunReport {
     return { ok: false, findings: [], exitCode: result.exitCode, timedOut: true, durationMs: result.durationMs };
   }
 
-  const findings = [...parseGodotOutput(result.stdout), ...parseGodotOutput(result.stderr)];
+  const findings = parseBothStreams(result);
   const hasErrors = findings.some((f) => f.severity === "error");
   const ok = !hasErrors && result.exitCode === 0;
 
@@ -73,6 +73,38 @@ export interface DebugOutput {
   findings: Finding[];
   stdout: string;
   stderr: string;
+  /** Exit code of the finished run, or null while it is still running or if it was killed by a
+   * signal. */
+  exitCode: number | null;
+  /** Signal that ended the run (e.g. "SIGKILL" after stop_project), or null. */
+  signal: string | null;
+  /** True when `stdout`/`stderr` above are a TAIL of the real output rather than all of it.
+   * `findings` are always parsed from the complete output, never from the truncated view. */
+  truncated: boolean;
+  /** Human-readable note when something about this report needs saying out loud — currently that
+   * output was truncated, and that a run ended by a signal is not a successful run. Null when
+   * there is nothing to add. */
+  message: string | null;
+}
+
+/** Default cap, per stream, on the raw output get_debug_output returns. A background game left
+ * running for minutes emits megabytes; handing all of it back drops the lot into the model's
+ * context. */
+export const DEFAULT_DEBUG_OUTPUT_MAX_BYTES = 32_768;
+
+/**
+ * Keeps the LAST `maxBytes` bytes, not the first: when a run is being debugged, what just happened
+ * is the interesting part and the startup banner is not. Cuts on a UTF-8 character boundary
+ * (Buffer, not String.slice) so a truncated multi-byte character cannot produce mojibake.
+ */
+export function tailBytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return { text, truncated: false };
+  // Walk forward off any UTF-8 continuation bytes (0b10xxxxxx) the cut landed in the middle of,
+  // so the tail starts at a real character rather than a replacement glyph.
+  let start = buf.byteLength - maxBytes;
+  while (start < buf.byteLength && (buf[start] & 0b1100_0000) === 0b1000_0000) start++;
+  return { text: buf.subarray(start).toString("utf8"), truncated: true };
 }
 
 type LastRun =
@@ -138,40 +170,87 @@ export function stopProject(): StopResult {
   return { stopped: true, pid, message: `Stopped running project (pid ${pid ?? "unknown"}).` };
 }
 
-/** Parses whatever the running or last-finished process has emitted so far, from both streams. */
-export function getDebugOutput(): DebugOutput {
+/**
+ * Parses whatever the running or last-finished process has emitted so far, from both streams.
+ *
+ * `maxBytes` caps the RAW output returned, per stream, keeping the tail. `findings` are always
+ * parsed from the complete output first, so capping the transcript never costs a diagnostic.
+ */
+export function getDebugOutput(opts: { maxBytes?: number } = {}): DebugOutput {
+  const maxBytes = opts.maxBytes ?? DEFAULT_DEBUG_OUTPUT_MAX_BYTES;
+
+  const shape = (
+    base: Omit<DebugOutput, "stdout" | "stderr" | "truncated" | "message">,
+    rawStdout: string,
+    rawStderr: string,
+    extraMessage: string | null
+  ): DebugOutput => {
+    const out = tailBytes(rawStdout, maxBytes);
+    const err = tailBytes(rawStderr, maxBytes);
+    const truncated = out.truncated || err.truncated;
+    const notes: string[] = [];
+    if (truncated) {
+      notes.push(
+        `Output was truncated to the last ${maxBytes} bytes per stream; the findings above were ` +
+          `parsed from the complete output. Raise max_bytes to see more.`
+      );
+    }
+    if (extraMessage !== null) notes.push(extraMessage);
+    return {
+      ...base,
+      stdout: out.text,
+      stderr: err.text,
+      truncated,
+      message: notes.length > 0 ? notes.join(" ") : null,
+    };
+  };
+
   if (last === null) {
-    return { running: false, pid: null, ok: null, findings: [], stdout: "", stderr: "" };
+    return shape(
+      { running: false, pid: null, ok: null, findings: [], exitCode: null, signal: null },
+      "",
+      "",
+      null
+    );
   }
 
   if (last.kind === "foreground") {
-    return {
-      running: false,
-      pid: null,
-      ok: last.report.ok,
-      findings: last.report.findings,
-      stdout: last.result.stdout,
-      stderr: last.result.stderr,
-    };
+    return shape(
+      {
+        running: false,
+        pid: null,
+        ok: last.report.ok,
+        findings: last.report.findings,
+        exitCode: last.report.exitCode,
+        signal: null,
+      },
+      last.result.stdout,
+      last.result.stderr,
+      null
+    );
   }
 
   const { stdout, stderr } = last.handle.output();
-  const findings = [...parseGodotOutput(stdout), ...parseGodotOutput(stderr)];
+  const findings = parseBothStreams({ stdout, stderr });
   const hasErrors = findings.some((f) => f.severity === "error");
   const running = last.handle.running;
+  const exitCode = running ? null : last.handle.exitCode;
+  const signal = running ? null : last.handle.signal;
 
-  return {
-    running,
-    pid: last.handle.pid,
-    // While still running, no verdict is final yet — surface findings seen so far without
-    // asserting success. Once it has exited, the same exit-code-is-corroboration-only rule as
-    // summariseRun applies, but the exit code itself isn't available from a ProcessHandle, so the
-    // verdict here rests on findings alone.
-    ok: running ? null : !hasErrors,
-    findings,
+  // While still running, no verdict is final yet — surface findings seen so far without asserting
+  // success. Once it has exited, the same exit-code-is-corroboration-only rule as summariseRun
+  // applies: findings decide failure, and a clean exit is required to corroborate success. A run
+  // that stop_project SIGKILLed has no exit code at all, and reporting it as a successful run —
+  // which is exactly what this did while ProcessHandle discarded the terminal status — is a lie
+  // about a process the caller itself just killed.
+  const ok = running ? null : !hasErrors && exitCode === 0;
+
+  return shape(
+    { running, pid: last.handle.pid, ok, findings, exitCode, signal },
     stdout,
     stderr,
-  };
+    signal !== null ? `The run did not exit on its own — it was terminated by ${signal}.` : null
+  );
 }
 
 export function registerRunTools(server: McpServer): void {
@@ -241,12 +320,23 @@ export function registerRunTools(server: McpServer): void {
         "Report parsed diagnostics from the running or last-finished run_project process, reading " +
         "both stdout and stderr (capability matrix P16 — Godot errors split across both streams; " +
         "`Error: Can't run project…` prints to stdout while autoload/script/shader errors print to " +
-        "stderr). `ok` is null while a background run is still in progress and no verdict is final.",
-      inputSchema: {},
+        "stderr). `ok` is null while a background run is still in progress and no verdict is final; " +
+        "once finished it also requires a clean exit, so a run ended by stop_project (SIGKILL, " +
+        "reported in `signal`) is never reported as a successful one. Raw output is capped and " +
+        "returned as a TAIL — `truncated` and `message` say so when that happened, and findings are " +
+        "always parsed from the complete output regardless.",
+      inputSchema: {
+        max_bytes: z.number().int().min(1024).max(10_000_000).optional().describe(
+          `Maximum bytes of raw output to return per stream, keeping the most recent (tail); ` +
+            `default ${DEFAULT_DEBUG_OUTPUT_MAX_BYTES}. A background game running for minutes ` +
+            `emits megabytes, so this exists to keep it out of the context window; parsed findings ` +
+            `are unaffected by it.`
+        ),
+      },
     },
-    async () => {
+    async ({ max_bytes }) => {
       try {
-        return ok(getDebugOutput());
+        return ok(getDebugOutput({ maxBytes: max_bytes }));
       } catch (e) {
         return fail(e);
       }

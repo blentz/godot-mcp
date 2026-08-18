@@ -208,6 +208,93 @@ describe("runProject / stopProject / getDebugOutput", () => {
     expect(getDebugOutput().running).toBe(false);
   });
 
+  // Measured against a real Godot binary: after stop_project SIGKILLed a background run,
+  // get_debug_output returned running:false ok:true findings:0 — it reported a process the caller
+  // had just killed as a successful run. The root cause was ProcessHandle carrying no terminal
+  // status at all, so the verdict rested on findings alone.
+  it("does not report a killed background run as a successful one", async () => {
+    const { runProject, stopProject, getDebugOutput } = await freshRunModule();
+    const binary = writeFakeGodot(root, "exec sleep 30");
+    await runProject(root, { binary });
+    await new Promise((r) => setTimeout(r, 300));
+    stopProject();
+    await new Promise((r) => setTimeout(r, 400));
+
+    const debug = getDebugOutput();
+    expect(debug.running).toBe(false);
+    expect(debug.ok).toBe(false);
+    expect(debug.exitCode).toBe(null);
+    expect(debug.signal).toBe("SIGKILL");
+    expect(debug.message).toMatch(/terminated by SIGKILL/);
+  });
+
+  it("reports a background run that exited cleanly on its own as a success", async () => {
+    const { runProject, getDebugOutput } = await freshRunModule();
+    const binary = writeFakeGodot(root, "exit 0");
+    await runProject(root, { binary });
+    await new Promise((r) => setTimeout(r, 400));
+
+    const debug = getDebugOutput();
+    expect(debug.running).toBe(false);
+    expect(debug.exitCode).toBe(0);
+    expect(debug.signal).toBe(null);
+    expect(debug.ok).toBe(true);
+  });
+
+  it("reports a background run that exited non-zero as a failure", async () => {
+    const { runProject, getDebugOutput } = await freshRunModule();
+    const binary = writeFakeGodot(root, "exit 4");
+    await runProject(root, { binary });
+    await new Promise((r) => setTimeout(r, 400));
+
+    const debug = getDebugOutput();
+    expect(debug.exitCode).toBe(4);
+    expect(debug.ok).toBe(false);
+  });
+
+  // A background game running for minutes emits megabytes; handing all of it back drops the lot
+  // into the model's context.
+  it("caps raw output at max_bytes, keeping the TAIL and saying it truncated", async () => {
+    const { runProject, getDebugOutput, stopProject } = await freshRunModule();
+    // 3000 lines of "xxxx", then a distinctive last line, then hold the process open.
+    const binary = writeFakeGodot(root, 'for i in $(seq 1 3000); do echo xxxxxxxxxx; done; echo LAST_LINE_MARKER; exec sleep 30');
+    await runProject(root, { binary });
+    await new Promise((r) => setTimeout(r, 600));
+
+    const capped = getDebugOutput({ maxBytes: 2048 });
+    expect(capped.truncated).toBe(true);
+    expect(Buffer.byteLength(capped.stdout, "utf8")).toBeLessThanOrEqual(2048);
+    // The TAIL, not the head: what just happened is what matters when debugging.
+    expect(capped.stdout).toContain("LAST_LINE_MARKER");
+    expect(capped.message).toMatch(/truncated/i);
+
+    const uncapped = getDebugOutput({ maxBytes: 10_000_000 });
+    expect(uncapped.truncated).toBe(false);
+    expect(uncapped.message).toBe(null);
+    expect(Buffer.byteLength(uncapped.stdout, "utf8")).toBeGreaterThan(2048);
+
+    stopProject();
+  });
+
+  it("parses findings from the COMPLETE output even when the returned transcript is truncated", async () => {
+    const { runProject, getDebugOutput, stopProject } = await freshRunModule();
+    // The error is printed FIRST and then buried under padding, so a parser fed only the tail
+    // would miss it entirely.
+    const binary = writeFakeGodot(
+      root,
+      'echo "ERROR: Failed to instantiate an autoload, script is not a tool script." 1>&2; for i in $(seq 1 3000); do echo xxxxxxxxxx 1>&2; done; exec sleep 30'
+    );
+    await runProject(root, { binary });
+    await new Promise((r) => setTimeout(r, 600));
+
+    const debug = getDebugOutput({ maxBytes: 1024 });
+    expect(debug.truncated).toBe(true);
+    expect(debug.stderr).not.toContain("Failed to instantiate an autoload");
+    expect(debug.findings.some((f) => /Failed to instantiate an autoload/.test(f.message))).toBe(true);
+
+    stopProject();
+  });
+
   it("windowed run fails with DISPLAY_REQUIRED when no display is available", async () => {
     delete process.env.DISPLAY;
     delete process.env.WAYLAND_DISPLAY;
