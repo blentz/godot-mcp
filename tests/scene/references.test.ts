@@ -18,6 +18,21 @@ other = NodePath("Cam")
 [connection signal="hit" from="Walls/Brick" to="Cam" method="_on_hit"]
 `;
 
+// A NodePath can address a property on a node via a colon suffix, e.g. "Walls/Brick:position".
+const SCENE_WITH_SUBNAME = `[gd_scene format=3]
+
+[node name="Root" type="Node2D"]
+
+[node name="Walls" type="Node2D" parent="."]
+
+[node name="Brick" type="StaticBody2D" parent="Walls"]
+
+[node name="Cam" type="Camera2D" parent="."]
+target = NodePath("Walls/Brick:position")
+
+[connection signal="hit" from="Walls/Brick" to="Cam" method="_on_hit"]
+`;
+
 describe("rewriteNodeReferences", () => {
   it("rewrites descendant parent attributes", () => {
     const blocks = parseSceneFile(SCENE);
@@ -55,6 +70,38 @@ describe("rewriteNodeReferences", () => {
   it("reports how many references it changed", () => {
     const blocks = parseSceneFile(SCENE);
     // Brick's parent attr, the NodePath, and the connection `from`.
+    expect(rewriteNodeReferences(blocks, "Walls", "Barriers")).toBe(3);
+  });
+});
+
+describe("rewriteNodeReferences with NodePath subnames", () => {
+  it("rewrites a NodePath subname reference when the renamed node is the target itself", () => {
+    const blocks = parseSceneFile(SCENE_WITH_SUBNAME);
+    expect(renameNode(blocks, "Walls/Brick", "Block")).toBe("Walls/Block");
+    expect(serializeSceneFile(blocks)).toContain('target = NodePath("Walls/Block:position")');
+  });
+
+  it("rewrites a NodePath subname reference when renaming an ancestor", () => {
+    const blocks = parseSceneFile(SCENE_WITH_SUBNAME);
+    rewriteNodeReferences(blocks, "Walls", "Barriers");
+    expect(serializeSceneFile(blocks)).toContain('target = NodePath("Barriers/Brick:position")');
+  });
+
+  it("does not touch a subname NodePath that merely shares a prefix", () => {
+    const blocks = parseSceneFile(SCENE_WITH_SUBNAME);
+    rewriteNodeReferences(blocks, "Wall", "Barrier");
+    expect(serializeSceneFile(blocks)).toContain('NodePath("Walls/Brick:position")');
+  });
+
+  it("still rewrites connection endpoints exactly as before, unaffected by the colon boundary", () => {
+    const blocks = parseSceneFile(SCENE_WITH_SUBNAME);
+    rewriteNodeReferences(blocks, "Walls", "Barriers");
+    expect(serializeSceneFile(blocks)).toContain('from="Barriers/Brick"');
+  });
+
+  it("counts a subname NodePath rewrite in the returned change count", () => {
+    const blocks = parseSceneFile(SCENE_WITH_SUBNAME);
+    // Brick's parent attr, the subname NodePath, and the connection `from`.
     expect(rewriteNodeReferences(blocks, "Walls", "Barriers")).toBe(3);
   });
 });

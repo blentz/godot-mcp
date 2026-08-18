@@ -45,9 +45,18 @@ export function removeNodeAndDescendants(blocks: SceneBlock[], nodePath: string)
   return doomed.size;
 }
 
-/** True when `candidate` is `base` itself or lives beneath it. */
+/**
+ * True when `candidate` is `base` itself, lives beneath it (`/` boundary), or names a
+ * subresource/property on it (`:` boundary, e.g. `NodePath("Walls/Brick:position")`).
+ * Only `/` and `:` count as boundaries — a bare shared prefix like `Wall` vs. `Walls` does not
+ * match, since neither `"Walls".startsWith("Wall/")` nor `"Walls".startsWith("Wall:")` holds.
+ *
+ * Deliberately out of scope: absolute NodePaths such as `NodePath("/root/Main/Walls")`. Those
+ * address the live scene tree at runtime relative to wherever the scene is instantiated, not a
+ * path within this file, so rewriting them statically here could be actively wrong.
+ */
 function matchesPath(candidate: string, base: string): boolean {
-  return candidate === base || candidate.startsWith(`${base}/`);
+  return candidate === base || candidate.startsWith(`${base}/`) || candidate.startsWith(`${base}:`);
 }
 
 function replacePrefix(candidate: string, oldPath: string, newPath: string): string {
