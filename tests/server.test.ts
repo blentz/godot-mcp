@@ -48,6 +48,8 @@ const EXPECTED_TOOLS = [
   "run_project",
   "stop_project",
   "get_debug_output",
+  "validate_script",
+  "check_shaders",
 ];
 
 /**
