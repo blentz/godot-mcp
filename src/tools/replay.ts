@@ -1,6 +1,16 @@
-import type { RunResult } from "../cli/process.js";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { runProcess, type RunResult } from "../cli/process.js";
 import { parseBothStreams, type Finding } from "../cli/parse.js";
 import { collectMarkers } from "../cli/markers.js";
+import { godotArgs, requireGodot } from "../cli/godot.js";
+import { getProjectSettings } from "./project-config.js";
+import { unquote } from "../scene/model.js";
+import { existsInProject } from "../scene/io.js";
+import { GodotMcpError } from "../core/errors.js";
+import { ok, fail, requireProjectRoot } from "./shared.js";
 import { baseReport, type ToolReport } from "./report.js";
 
 /**
@@ -541,4 +551,288 @@ export function summariseReplay(result: RunResult, command: string, scenePath: s
     events,
     state,
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// replay_input
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Absolute path to the runtime helper GDScript, resolved relative to THIS module rather than
+ * process.cwd() — same reasoning as CAPTURE_SCRIPT/SCRIPT_INFO_SCRIPT: both `src/tools/replay.ts`
+ * and its compiled `dist/tools/replay.js` sit two directories below the repo root, so the same
+ * "../../scripts/runtime/…" climb finds the file whether tests run against source or the
+ * published build runs against dist.
+ */
+const REPLAY_SCRIPT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "scripts",
+  "runtime",
+  "replay.gd"
+);
+
+/**
+ * `scene`, schedule `action`, dump `node`, and dump `property` names all reach replay.gd through
+ * environment variables and are echoed into its marker stream — a newline in any of them fabricates
+ * an extra line that looks like a real marker, the same injection vector csharp.ts/visual.ts's
+ * NO_NEWLINE_RE guards against. Unlike those tools, a literal "|" is deliberately NOT rejected here
+ * (Task 1's Critical #1/#2 fix): the marker wire format is one JSON object per line, and Godot
+ * itself permits "|" in a real node name, so rejecting it would wrongly refuse legitimate input.
+ */
+const NO_NEWLINE_RE = /^[^\r\n]*$/;
+
+export interface ScheduleEntry {
+  frame: number;
+  action: string;
+  pressed: boolean;
+}
+
+export interface DumpSpec {
+  node: string;
+  properties: string[];
+}
+
+export interface ReplayOptions {
+  scene?: string;
+  schedule: ScheduleEntry[];
+  dump?: DumpSpec[];
+  frames?: number;
+  binary?: string;
+  timeoutMs?: number;
+}
+
+/**
+ * Replay a scripted input schedule against a scene through replay.gd, and optionally dump node
+ * property state at the end of the run.
+ *
+ * Every input is validated here, in the plain function, not only in the zod schema at
+ * registration time — this function is directly reachable from a caller that never goes through
+ * `registerReplayTools`' schema, which is exactly how it is exercised in
+ * tests/tools/replay.test.ts.
+ *
+ * Validation order matters: `schedule` must be a non-empty array before anything else is
+ * inspected (an empty schedule is a caller mistake, not a no-op run — Math.max() over an empty
+ * array is -Infinity, which would otherwise corrupt the `frames` default below). Each entry's
+ * `frame` is checked with `!Number.isInteger(f) || f < 1`, never a bare `f < 1`: a bare check lets
+ * NaN and Infinity through as "not less than 1", and silently truncates a fractional frame like 2.9
+ * downstream instead of refusing it — the same defect Phase 4's capture_screenshot fixed for its
+ * own `frame` parameter (see captureScreenshot's Fix 1). `frames` (the total run length) defaults
+ * to one past the latest scheduled frame, and any scheduled frame beyond it is rejected outright —
+ * a schedule entry that can never fire is a caller error worth naming, not a silent no-op.
+ */
+export async function replayInput(projectRoot: string, opts: ReplayOptions): Promise<ReplayReport> {
+  if (!Array.isArray(opts.schedule) || opts.schedule.length === 0) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      "schedule must be a non-empty array of {frame, action, pressed} entries. An empty schedule " +
+        "is a caller mistake, not a no-op run."
+    );
+  }
+
+  for (const entry of opts.schedule) {
+    if (!Number.isInteger(entry.frame) || entry.frame < 1) {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `schedule frame must be a positive integer >= 1 (got ${entry.frame}). Non-integer and ` +
+          `non-finite values (NaN, Infinity, 2.9, …) are refused rather than silently truncated or ` +
+          `clamped downstream.`
+      );
+    }
+    if (!NO_NEWLINE_RE.test(entry.action)) {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `schedule action "${entry.action}" must not contain a newline or carriage return: it is ` +
+          `echoed into replay.gd's marker stream, and a newline there can forge extra marker lines.`
+      );
+    }
+  }
+
+  const maxScheduledFrame = Math.max(...opts.schedule.map((e) => e.frame));
+  const frames = opts.frames ?? maxScheduledFrame + 1;
+  if (!Number.isInteger(frames) || frames < 1) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `frames must be a positive integer >= 1 (got ${frames}).`
+    );
+  }
+  if (maxScheduledFrame > frames) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `schedule entry at frame ${maxScheduledFrame} would never fire: the run is only ${frames} ` +
+        `frames long. Raise \`frames\` to at least ${maxScheduledFrame}, or lower the schedule entry.`
+    );
+  }
+
+  const dump = opts.dump ?? [];
+  for (const spec of dump) {
+    if (!NO_NEWLINE_RE.test(spec.node)) {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `dump node "${spec.node}" must not contain a newline or carriage return: it is echoed into ` +
+          `replay.gd's marker stream, and a newline there can forge extra marker lines.`
+      );
+    }
+    for (const property of spec.properties) {
+      if (!NO_NEWLINE_RE.test(property)) {
+        throw new GodotMcpError(
+          "PARSE_FAILED",
+          `dump property "${property}" on node "${spec.node}" must not contain a newline or ` +
+            `carriage return: it is echoed into replay.gd's marker stream, and a newline there can ` +
+            `forge extra marker lines.`
+        );
+      }
+    }
+  }
+
+  if (opts.scene !== undefined && !NO_NEWLINE_RE.test(opts.scene)) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `scene must not contain a newline or carriage return: it is echoed into replay.gd's marker ` +
+        `stream via MCP_SCENE, and a newline there can forge extra marker lines.`
+    );
+  }
+
+  let resScene: string;
+  if (opts.scene !== undefined) {
+    resScene = opts.scene.startsWith("res://") ? opts.scene : `res://${opts.scene.replace(/^\/+/, "")}`;
+  } else {
+    // No explicit scene: fall back to project.godot's own default, per getProjectSettings /
+    // unquote (see captureScreenshot's identical fallback). Fail clearly, the same way a missing
+    // project.godot does, rather than replaying something arbitrary.
+    const settings = await getProjectSettings(projectRoot);
+    const mainScene = unquote(settings["application/run/main_scene"]);
+    if (!mainScene) {
+      throw new GodotMcpError(
+        "FILE_NOT_FOUND",
+        `No scene was given, and project.godot under ${projectRoot} has no ` +
+          `application/run/main_scene set. Pass \`scene\` explicitly.`
+      );
+    }
+    resScene = mainScene;
+  }
+
+  // `scene` must resolve inside the project — existsInProject applies resolveInProject's jail
+  // internally (see scene/io.ts), so this both jails and confirms the file exists in one call,
+  // matching captureScreenshot's identical use of it. No `out`-style jailed output path applies to
+  // this tool (replay_input produces a report, not a file).
+  if (!(await existsInProject(projectRoot, resScene))) {
+    throw new GodotMcpError("FILE_NOT_FOUND", `No such scene: ${resScene}.`);
+  }
+
+  const { binary } = await requireGodot(projectRoot, opts.binary);
+
+  // --fixed-fps: measured (per this task's brief) byte-identical results with and without it, so
+  // this costs nothing and removes timing as a variable across machines. Tier B — headless, via
+  // godotArgs(), matching every other no-display helper in this codebase (csharp.ts, validate.ts).
+  const args = godotArgs(projectRoot, ["--fixed-fps", "60", "--script", REPLAY_SCRIPT]);
+  const command = `${binary} ${args.join(" ")}`;
+
+  const result = await runProcess(binary, args, {
+    cwd: projectRoot,
+    timeoutMs: opts.timeoutMs ?? 60_000,
+    env: {
+      ...process.env,
+      MCP_SCENE: resScene,
+      MCP_FRAMES: String(frames),
+      MCP_SCHEDULE: JSON.stringify(opts.schedule),
+      MCP_DUMP: JSON.stringify(dump),
+    },
+  });
+
+  return summariseReplay(result, command, resScene);
+}
+
+/** Exported as a constant so its wording is directly testable rather than only reachable through
+ * a live MCP client. */
+export const REPLAY_INPUT_DESCRIPTION =
+  "Replay a scripted input schedule against a scene through a small runtime headless helper, and " +
+    "optionally dump node property state at the end of the run. `schedule` is a non-empty array of " +
+    "{frame, action, pressed} entries — `frame` counts from scene load and must be >= 1, `action` " +
+    "must be a defined InputMap action, and each event is synthesized as a real InputEvent so it " +
+    "reaches both Input.is_action_pressed() polling AND _input()/_unhandled_input() (a bare " +
+    "Input.action_press() would not). `frames` is the total run length and defaults to one past the " +
+    "latest scheduled frame; any scheduled frame beyond it is rejected rather than silently never " +
+    "firing. `dump` optionally reads back named properties from named nodes after the run completes, " +
+    "distinguishing a property that genuinely does not exist from one whose value is null. `scene` " +
+    "defaults to project.godot's application/run/main_scene when omitted, and must resolve inside " +
+    "the project. Fail-safe: an undelivered scheduled action, a missing dump node, an unrecoverable " +
+    "schedule error, or an unrelated engine error printed anywhere during the run all set ok: false " +
+    "— check `findings` for why before trusting ok alone.";
+
+export function registerReplayTools(server: McpServer): void {
+  server.registerTool(
+    "replay_input",
+    {
+      description: REPLAY_INPUT_DESCRIPTION,
+      inputSchema: {
+        schedule: z
+          .array(
+            z.object({
+              frame: z.number().int().min(1, "frame must be >= 1").describe(
+                "Frame to deliver this action on, counted from scene load. Must be an integer >= 1."
+              ),
+              action: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
+                "InputMap action name to synthesize, e.g. \"ui_accept\" or a project-defined action."
+              ),
+              pressed: z.boolean().describe("Whether this delivers a press (true) or release (false) event."),
+            })
+          )
+          .min(1, "schedule must be a non-empty array")
+          .describe(
+            "Non-empty array of {frame, action, pressed} entries to replay in order. An empty " +
+              "schedule is refused as a caller mistake, not run as a no-op."
+          ),
+        dump: z
+          .array(
+            z.object({
+              node: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
+                'Node path relative to the scene root to read properties from, e.g. "." or "Player".'
+              ),
+              properties: z
+                .array(z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return"))
+                .describe("Property names to read from this node after the run completes."),
+            })
+          )
+          .optional()
+          .describe(
+            "Optional list of nodes/properties to read back after the run completes. Distinguishes " +
+              "a property that does not exist from one whose value is genuinely null."
+          ),
+        scene: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").optional().describe(
+          'Scene to replay against, e.g. "res://scenes/Main.tscn". Defaults to ' +
+            "application/run/main_scene from project.godot; fails clearly if neither is available."
+        ),
+        frames: z.number().int().min(1, "frames must be >= 1").optional().describe(
+          "Total frames to run, counted from scene load; defaults to one past the latest scheduled " +
+            "frame. A scheduled frame beyond this value is rejected rather than silently never firing."
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        timeout_ms: z.number().int().min(1000).max(3600000).optional().describe(
+          "Maximum milliseconds to wait for the replay to complete; default 60000. Reporting " +
+            "timeout as a failed run is guaranteed."
+        ),
+        binary: z.string().optional().describe("Godot binary path; overrides discovery."),
+      },
+    },
+    async ({ schedule, dump, scene, frames, project, timeout_ms, binary }) => {
+      try {
+        const root = requireProjectRoot(project);
+        const report = await replayInput(root, {
+          schedule,
+          dump,
+          scene,
+          frames,
+          timeoutMs: timeout_ms,
+          binary,
+        });
+        return ok(report);
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
 }

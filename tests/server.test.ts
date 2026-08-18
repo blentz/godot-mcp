@@ -57,6 +57,7 @@ const EXPECTED_TOOLS = [
   "csharp_script_info",
   "validate_node_property",
   "capture_screenshot",
+  "replay_input",
 ];
 
 /**

@@ -1,5 +1,8 @@
-import { describe, it, expect } from "vitest";
-import { summariseReplay } from "../../src/tools/replay.js";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { summariseReplay, replayInput } from "../../src/tools/replay.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
@@ -260,5 +263,44 @@ MCP_RP_DONE: 1
       expect(r.state).toEqual([]);
       expect(r.findings.some((f) => /did not decode/.test(f.message))).toBe(true);
     });
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+// replayInput — input handling (Task 2)
+// -------------------------------------------------------------------------------------------
+
+let ROOT: string;
+
+beforeEach(() => {
+  ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-replay-"));
+  fs.writeFileSync(path.join(ROOT, "project.godot"), "config_version=5\n");
+});
+
+afterEach(() => fs.rmSync(ROOT, { recursive: true, force: true }));
+
+describe("replayInput input handling", () => {
+  it("refuses a non-integer or sub-1 frame", async () => {
+    for (const f of [0, -1, 2.5, NaN, Infinity]) {
+      await expect(replayInput(ROOT, { schedule: [{ frame: f, action: "ui_accept", pressed: true }] }))
+        .rejects.toMatchObject({ code: "PARSE_FAILED" });
+    }
+  });
+
+  it("refuses a schedule entry that would never fire", async () => {
+    await expect(replayInput(ROOT, { frames: 3, schedule: [{ frame: 9, action: "ui_accept", pressed: true }] }))
+      .rejects.toThrow(/never/i);
+  });
+
+  it("refuses an empty schedule", async () => {
+    await expect(replayInput(ROOT, { schedule: [] })).rejects.toThrow();
+  });
+
+  it("refuses newlines in an action name, a node path, and a property name", async () => {
+    await expect(replayInput(ROOT, { schedule: [{ frame: 1, action: "a\nMCP_RP_DONE: 1", pressed: true }] })).rejects.toThrow();
+    await expect(replayInput(ROOT, { schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+      dump: [{ node: ".\nx", properties: ["y"] }] })).rejects.toThrow();
+    await expect(replayInput(ROOT, { schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+      dump: [{ node: ".", properties: ["y\nz"] }] })).rejects.toThrow();
   });
 });

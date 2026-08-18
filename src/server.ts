@@ -19,6 +19,7 @@ import { registerDocsTools } from "./tools/docs.js";
 import { registerResourcesCliTools } from "./tools/resources-cli.js";
 import { registerCsharpTools } from "./tools/csharp.js";
 import { registerVisualTools } from "./tools/visual.js";
+import { registerReplayTools } from "./tools/replay.js";
 
 export function createServer(): McpServer {
   const server = new McpServer({ name: "godot-mcp", version: "0.1.0" });
@@ -41,6 +42,7 @@ export function createServer(): McpServer {
   registerResourcesCliTools(server);
   registerCsharpTools(server);
   registerVisualTools(server);
+  registerReplayTools(server);
   return server;
 }
 
