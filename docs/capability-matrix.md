@@ -68,3 +68,30 @@ A single-command runner is not yet written; it lands with the phase 0 test harne
 probes become part of the test suite.
 
 The matrix is version-specific. Regenerate it when targeting a different Godot release.
+
+---
+
+## Phase 2 addendum — Tier B measurements (2026-08-18)
+
+Measured before planning Phase 2, on the same Godot 4.7 mono binary and .NET 10.0.110.
+
+| # | Capability | Verdict | Evidence |
+|---|---|---|---|
+| P11b | GDScript `--check-only` exit code | **PASS — supersedes P11** | Re-measured without a pipe, which is what invalidated the original probe. A file with a parse error exits **1**; a valid file exits **0**. Diagnostics still come from stderr (`SCRIPT ERROR: Parse Error: …` plus `at: GDScript::reload (res://file.gd:LINE)`), but the exit code is now a usable first-pass signal. |
+| P12 | `dotnet test` — passing run | **PASS** | Exits 0. Summary line is parseable: `Passed!  - Failed:     0, Passed:    46, Skipped:     0, Total:    46, Duration: 652 ms - Pyro3.Tests.dll (net10.0)`. |
+| P13 | `dotnet test` — assertion failure | **PASS** | Per-test block is parseable: a `[FAIL]` line, then `Failed <FullyQualifiedName> [Nms]`, `Error Message:` with the assertion text, and `Stack Trace:` carrying `at <Method>() in <abs-path>:line <N>`. Summary line reports the same shape with non-zero `Failed:`. |
+| P14 | `dotnet test` — compile error | **PASS** | Reported in MSBuild's diagnostic form, identical to `dotnet build`: `<abs-path>(line,col): error CSxxxx: <message> [<csproj>]`. A build failure and a test failure are therefore distinguishable by shape, not just by exit code. |
+| P15 | `run_project` exit code as a success signal | **FAIL — do not rely on it** | A project whose autoloads and main-scene scripts all fail to instantiate still exits **0**, with the failures visible only on stderr (`ERROR: Failed to instantiate an autoload …`, `ERROR: Cannot instantiate C# script …`). Meanwhile a project with a missing main scene exits **1**, and so does an empty-but-valid project with nothing to run. The exit code conflates "nothing to do" with "failed", and reports catastrophic script failure as success. |
+
+### Design consequences
+
+1. **`get_debug_output` must parse stderr; the exit code is not a substitute.** P15 is the sharpest finding
+   here: the single most obvious success signal reports a completely broken game as fine. Any tool that
+   returns "ran successfully" on the strength of `exit === 0` is lying.
+2. **`validate_script` can use the exit code as a fast path for GDScript** (P11b) but must still surface the
+   stderr diagnostic, since the exit code carries no location.
+3. **`run_tests` needs two parsers, not one** — MSBuild diagnostics for a build that failed before any test
+   ran (P14), and the xunit block format for tests that ran and failed (P13). Reporting a compile error as
+   "0 tests passed" would be true and useless.
+4. The original P11's caveat is now closed. It was wrong because the probe piped output and read the
+   pipeline's status; the lesson is recorded in the Phase 1c decision record.
