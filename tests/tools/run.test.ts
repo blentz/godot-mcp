@@ -56,6 +56,32 @@ describe("summariseRun", () => {
     expect(r.ok).toBe(false);
     expect(r.timedOut).toBe(true);
   });
+
+  it("keeps findings parsed from output produced before a timeout", () => {
+    const r = summariseRun(
+      {
+        stdout: "",
+        stderr: "ERROR: Failed to instantiate an autoload, script 'res://a.gd' does not inherit from 'Node'.\n   at: start (main/main.cpp:4535)\n",
+        exitCode: null,
+        timedOut: true,
+        durationMs: 5000,
+      },
+      "godot --headless"
+    );
+    expect(r.timedOut).toBe(true);
+    expect(r.ok).toBe(false);
+    expect(r.findings.length).toBeGreaterThan(0);
+    expect(r.findings[0].message).toContain("Failed to instantiate an autoload");
+  });
+
+  it("still reports ok:false for a timeout that produced no parseable output", () => {
+    const r = summariseRun(
+      { stdout: "", stderr: "", exitCode: null, timedOut: true, durationMs: 5000 },
+      "godot --headless"
+    );
+    expect(r).toMatchObject({ ok: false, timedOut: true });
+    expect(r.findings).toEqual([]);
+  });
 });
 
 /**

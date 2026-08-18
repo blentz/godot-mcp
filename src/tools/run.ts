@@ -26,13 +26,13 @@ export interface RunReport extends ToolReport {
  * parsed and their findings merged.
  */
 export function summariseRun(result: RunResult, command: string): RunReport {
-  if (result.timedOut) {
-    return { ...baseReport(result, command, [], false), exitCode: result.exitCode };
-  }
-
   const findings = parseBothStreams(result);
   const hasErrors = findings.some((f) => f.severity === "error");
-  const ok = !hasErrors && result.exitCode === 0;
+
+  // A timeout means the process was killed, so ok is always false regardless of what was parsed.
+  // But we must keep the findings — Godot errors printed before the kill are exactly what the
+  // user needs to debug (see capability matrix P20: Godot can spawn dialogs outliving the process).
+  const ok = result.timedOut ? false : !hasErrors && result.exitCode === 0;
 
   return { ...baseReport(result, command, findings, ok), exitCode: result.exitCode };
 }
