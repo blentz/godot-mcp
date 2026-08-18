@@ -113,6 +113,45 @@ function expectHeadingAttrsPreservedUnordered(
   expect(signatures(after)).toEqual(signatures(before));
 }
 
+/**
+ * Parser-independent. Compares heading lines as raw text, using string operations only — no
+ * call into `parseSceneFile`/`parseAttrs` anywhere in this function — so it still sees a
+ * defect that causes the PARSER ITSELF to lose information. `expectHeadingAttrsPreserved`
+ * cannot: it re-parses both `before` and `after` with the same `parseSceneFile`, so if the
+ * parser mis-tokenises a value (e.g. its lossy fallback regex on a bracketed/quoted attribute),
+ * BOTH sides of that comparison lose the same information the same way and the check passes.
+ * Verified empirically — see the report's "Fix round 2" section: reproducing the original
+ * historical bug (restore the lossy `ATTR` regex inside `parseAttrs`, and make `setAttr` null
+ * `raw`) makes this check fail while `expectHeadingAttrsPreserved` stays green.
+ *
+ * Heading lines (matching `/^\[/`) are taken from each text in document order and paired
+ * positionally: rename does not add, remove, or move blocks, so index i before and after
+ * name the same block. For each pair, every `key="value"` token whose key is in `changeable`
+ * is blanked out via a plain regex replace on BOTH lines, then the redacted lines are asserted
+ * byte-identical. Any surviving difference is an attribute the rename had no business
+ * touching — dropped, truncated, or reformatted, whatever the parser made of it.
+ */
+function expectHeadingsTextuallyPreserved(before: string, after: string, changeable: string[]): void {
+  const headingsOf = (text: string): string[] => text.split("\n").filter((l) => l.startsWith("["));
+  const beforeHeadings = headingsOf(before);
+  const afterHeadings = headingsOf(after);
+  expect(afterHeadings.length).toBe(beforeHeadings.length);
+
+  const redact = (line: string): string => {
+    let out = line;
+    for (const key of changeable) {
+      // Matches `key="..."` with the same escaped-quote handling `quote()`/`unquote()` in
+      // model.ts use, so a legitimately re-quoted value of any content redacts cleanly.
+      out = out.replace(new RegExp(`\\b${key}="(?:[^"\\\\]|\\\\.)*"`, "g"), `${key}=<redacted>`);
+    }
+    return out;
+  };
+
+  for (let i = 0; i < beforeHeadings.length; i++) {
+    expect(redact(afterHeadings[i])).toBe(redact(beforeHeadings[i]));
+  }
+}
+
 describe("mutate gate: every fixture survives every mutation", () => {
   it("covers the whole corpus", () => {
     // Corrected floor: sceneFiles filters to .tscn only, of which the corpus holds 12
@@ -161,6 +200,10 @@ describe("mutate gate: every fixture survives every mutation", () => {
       // behind the same allowance. This is the check that actually distinguishes the two: every
       // attribute other than name/parent/from/to/path must survive byte-identical.
       expectHeadingAttrsPreserved(original, out, ["name", "parent", "from", "to", "path"]);
+      // Parser-independent counterpart to the check above: compares heading lines as raw
+      // text, so a defect in the parser's own tokenisation (which expectHeadingAttrsPreserved
+      // cannot see, since it re-parses both sides with that same parser) still gets caught.
+      expectHeadingsTextuallyPreserved(original, out, ["name", "parent", "from", "to", "path"]);
       expect(() => buildNodeTree(parseSceneFile(out))).not.toThrow();
     });
 
@@ -196,7 +239,13 @@ describe("mutate gate: every fixture survives every mutation", () => {
       expectStableOutput(out);
       expectNoUnexplainedLoss(original, out, [/^\[node /, /^\[connection /, /^\[editable /, /NodePath\(/]);
       // Reparent moves the leaf's block(s) elsewhere in the file, so positional pairing does
-      // not apply — see the doc comment on expectHeadingAttrsPreservedUnordered.
+      // not apply — see the doc comment on expectHeadingAttrsPreservedUnordered. No textual,
+      // parser-independent counterpart exists for reparent: block motion defeats positional
+      // line pairing, and sorting lines to fake one back would be dishonest — an unordered
+      // multiset of *lines* could match by accident far more easily than a multiset of
+      // *parsed attribute signatures* does. So this check keeps the parser-blindness
+      // limitation documented on expectHeadingAttrsPreservedUnordered: a defect in the parser
+      // itself, mirrored identically on both sides of the re-parse, would not be caught here.
       expectHeadingAttrsPreservedUnordered(original, out, ["name", "parent", "from", "to", "path"]);
       expect(() => buildNodeTree(parseSceneFile(out))).not.toThrow();
     });
