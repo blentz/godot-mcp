@@ -83,9 +83,12 @@ Measured before planning Phase 2, on the same Godot 4.7 mono binary and .NET 10.
 | P14 | `dotnet test` — compile error | **PASS** | Reported in MSBuild's diagnostic form, identical to `dotnet build`: `<abs-path>(line,col): error CSxxxx: <message> [<csproj>]`. A build failure and a test failure are therefore distinguishable by shape, not just by exit code. |
 | P15 | `run_project` exit code as a success signal | **FAIL — do not rely on it** | A project whose autoloads and main-scene scripts all fail to instantiate still exits **0**, with the failures visible only on stderr (`ERROR: Failed to instantiate an autoload …`, `ERROR: Cannot instantiate C# script …`). Meanwhile a project with a missing main scene exits **1**, and so does an empty-but-valid project with nothing to run. The exit code conflates "nothing to do" with "failed", and reports catastrophic script failure as success. |
 
+| P16 | Which stream carries a Godot error | **SPLIT — both must be read** | `Error: Can't run project: no main scene defined in the project.` is printed to **stdout**, while `ERROR: Failed to instantiate an autoload …`, `SCRIPT ERROR:` and `SHADER ERROR:` go to **stderr**. A tool reading only stderr reports a project that never started as a clean run. Verified by capturing the two streams to separate files. |
+| P17 | Shader error location, headless vs windowed | **DIFFERS** | Windowed emits `at: (null) (res://bad.gdshader:4)`; headless emits `at: (null) (:3)` — an empty file portion with a valid line. Since shader checking runs headless by design, a parser that requires a path before the colon discards the only location information available. |
+
 ### Design consequences
 
-1. **`get_debug_output` must parse stderr; the exit code is not a substitute.** P15 is the sharpest finding
+1. **`get_debug_output` must parse BOTH stdout and stderr, and the exit code is not a substitute for either.** P15 is the sharpest finding
    here: the single most obvious success signal reports a completely broken game as fine. Any tool that
    returns "ran successfully" on the strength of `exit === 0` is lying.
 2. **`validate_script` can use the exit code as a fast path for GDScript** (P11b) but must still surface the
