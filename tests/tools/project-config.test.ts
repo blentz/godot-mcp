@@ -89,6 +89,21 @@ describe("setProjectSetting", () => {
     expect(fs.readFileSync(path.join(root, "project.godot"), "utf8")).toBe(PROJECT);
   });
 
+  it("writes the exact bytes Godot would for a brand-new section's first key (regression)", async () => {
+    // Godot writes a blank line between a fresh section heading and its first key. That blank
+    // belongs to the section's own layout, not to a separator between blocks, so it must stay
+    // put rather than being treated like the block-trailing blank line moved in the cases above.
+    const bareRoot = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cfg-newsection-"));
+    try {
+      fs.writeFileSync(path.join(bareRoot, "project.godot"), "config_version=5\n");
+      await setProjectSetting(bareRoot, "display/window/size/viewport_width", "640", false);
+      const text = fs.readFileSync(path.join(bareRoot, "project.godot"), "utf8");
+      expect(text).toBe('config_version=5\n\n[display]\n\nwindow/size/viewport_width=640');
+    } finally {
+      fs.rmSync(bareRoot, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a blank line before the next [section] heading when adding a setting (regression)", async () => {
     const PROJECT2 = `[application]
 

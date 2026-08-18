@@ -203,12 +203,16 @@ describe("setEntry append layout preservation", () => {
     );
   });
 
-  it("appends before the trailing blank line when it lives in block.trailing (no entries yet)", () => {
+  it("leaves block.trailing untouched when the block has no entries yet (heading-to-first-entry blank stays put)", () => {
+    // Unlike the last-entry case, a block with no entries has no separator to protect: its
+    // `trailing` lines sit between the heading and the first entry (e.g. the blank line Godot
+    // writes after a project.godot section heading), which is exactly where they belong once
+    // the first entry is appended.
     const text = "[application]\n\n[display]\n";
     const blocks = parseSceneFile(text);
     const app = blocks.find((b) => b.type === "application")!;
     setEntry(app, "config/name", '"Pyro3"', "=");
-    expect(serializeSceneFile(blocks)).toBe('[application]\nconfig/name="Pyro3"\n\n[display]\n');
+    expect(serializeSceneFile(blocks)).toBe('[application]\n\nconfig/name="Pyro3"\n[display]\n');
   });
 
   it("does not move a trailing comment line — it stays attached to the entry above it", () => {

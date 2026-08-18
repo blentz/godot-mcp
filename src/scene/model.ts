@@ -204,17 +204,25 @@ export function setEntry(block: SceneBlock, key: string, value: string, sep?: st
   }
   const chosenSep = sep ?? block.entries[0]?.sep ?? " = ";
 
-  // The block's current tail (blockTail) may end with whitespace-only lines that separate
-  // this block from the next one in the file. If we simply pushed the new entry, it would
-  // land after that separator instead of before it, eroding the file's layout on every
-  // append. Pull any trailing whitespace-only lines off the tail first, append the new
-  // entry, then move those lines onto the new entry's `after` so they stay at the very end
-  // of the block. Comment lines are left in place — they plausibly describe the entry they
-  // currently follow, so relocating them would be wrong.
-  const tail = blockTail(block);
+  // If the block already has entries, the last entry's `after` may end with whitespace-only
+  // lines that separate this block from the next one in the file. If we simply pushed the new
+  // entry, it would land after that separator instead of before it, eroding the file's layout
+  // on every append. Pull any trailing whitespace-only lines off the last entry's `after`
+  // first, append the new entry, then move those lines onto the new entry's `after` so they
+  // stay at the very end of the block. Comment lines are left in place — they plausibly
+  // describe the entry they currently follow, so relocating them would be wrong.
+  //
+  // When the block has NO entries yet, `block.trailing` is left completely untouched: those
+  // lines sit between the heading and the first entry, not between this block and the next.
+  // In project.godot, for example, Godot writes a blank line between a section heading and
+  // its first key — that blank belongs to the section's own layout, not to a separator, so it
+  // must stay right where it is once the first entry is appended.
   const movedTrailer: string[] = [];
-  while (tail.length > 0 && /^\s*$/.test(tail[tail.length - 1])) {
-    movedTrailer.unshift(tail.pop()!);
+  if (block.entries.length > 0) {
+    const tail = blockTail(block);
+    while (tail.length > 0 && /^\s*$/.test(tail[tail.length - 1])) {
+      movedTrailer.unshift(tail.pop()!);
+    }
   }
 
   const newEntry: SceneEntry = { key, sep: chosenSep, value, after: movedTrailer };
