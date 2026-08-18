@@ -28,10 +28,18 @@ export function registerScriptTools(server: McpServer): void {
       description:
         "Read a script by path, or by the node it is attached to. Supply either `script`, or both `scene` and `node`.",
       inputSchema: {
-        script: z.string().optional(),
-        scene: z.string().optional(),
-        node: z.string().optional(),
-        project: z.string().optional(),
+        script: z.string().optional().describe(
+          'Script path, e.g. "res://nodes/Player.cs". Alternative to `scene`+`node`.'
+        ),
+        scene: z.string().optional().describe(
+          'Scene the node lives in, e.g. "res://scenes/Floor.tscn". Requires `node`; used instead of `script`.'
+        ),
+        node: z.string().optional().describe(
+          'Node path within `scene` whose attached script to read, e.g. "Walls/Brick".'
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
       },
     },
     async ({ script, scene, node, project }) => {
@@ -77,10 +85,14 @@ export function registerScriptTools(server: McpServer): void {
     {
       description: "Create or overwrite a script file. Works for both C# and GDScript.",
       inputSchema: {
-        script: z.string(),
-        text: z.string(),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        script: z.string().describe('Target path, e.g. "res://nodes/Player.cs", "res://nodes/player.gd".'),
+        text: z.string().describe("Full file contents to write."),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ script, text, project, dry_run }) => {
@@ -101,15 +113,24 @@ export function registerScriptTools(server: McpServer): void {
       inputSchema: {
         script: z.string().describe("Target path; its extension selects C# or GDScript."),
         base_type: z.string().default("Node").describe('Base class, e.g. "Node2D", "CharacterBody2D".'),
-        class_name: z.string().optional().describe("Defaults to the file stem in PascalCase."),
-        namespace: z.string().optional().describe("C# only."),
-        ready: z.boolean().default(true),
-        process: z.boolean().default(false),
-        physics_process: z.boolean().default(false),
-        input: z.boolean().default(false),
+        class_name: z.string().optional().describe(
+          "Defaults to the file stem in PascalCase. Required if the stem cannot become a valid C# " +
+            'identifier (e.g. it starts with a digit, such as "3d_thing").'
+        ),
+        namespace: z.string().optional().describe('C# only, e.g. "Pyro3.Nodes".'),
+        ready: z.boolean().default(true).describe("Include a `_Ready`/`_ready` override."),
+        process: z.boolean().default(false).describe("Include a `_Process`/`_process` override."),
+        physics_process: z.boolean().default(false).describe(
+          "Include a `_PhysicsProcess`/`_physics_process` override."
+        ),
+        input: z.boolean().default(false).describe("Include an `_Input`/`_input` override."),
         write: z.boolean().default(false).describe("Write the file as well as returning the text."),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "When `write` is true, return the diff without writing the file."
+        ),
       },
     },
     async (args) => {

@@ -119,11 +119,15 @@ export function registerResourceRefTools(server: McpServer): void {
         "Attach a C# or GDScript file to a node. Reuses the script's .uid sidecar when Godot has written " +
         "one; otherwise references it by path, which Godot resolves.",
       inputSchema: {
-        scene: z.string(),
-        node: z.string(),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
         script: z.string().describe('Script path, e.g. "res://nodes/Player.cs".'),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, node, script, project, dry_run }) => {
@@ -141,12 +145,16 @@ export function registerResourceRefTools(server: McpServer): void {
     {
       description: "Add an instance of another scene as a child node.",
       inputSchema: {
-        scene: z.string().describe("Scene to edit."),
+        scene: z.string().describe('Scene to edit, e.g. "res://scenes/Floor.tscn".'),
         instance: z.string().describe('Scene to instance, e.g. "res://actors/GasCan.tscn".'),
-        name: z.string().describe("Name for the new child node."),
-        parent: z.string().default("."),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        name: z.string().describe('Name for the new child node, e.g. "GasCan".'),
+        parent: z.string().default(".").describe('Parent node path for the new instance; "." is the scene root.'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, instance, name, parent, project, dry_run }) => {
@@ -164,11 +172,15 @@ export function registerResourceRefTools(server: McpServer): void {
     {
       description: "Set the texture of a Sprite2D (or any node with a `texture` property) to an image file.",
       inputSchema: {
-        scene: z.string(),
-        node: z.string(),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
         texture: z.string().describe('Image path, e.g. "res://art/player.png".'),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, node, texture, project, dry_run }) => {

@@ -90,7 +90,9 @@ export function registerSceneReadTools(server: McpServer): void {
         "Works without a running Godot process.",
       inputSchema: {
         scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
-        project: z.string().optional(),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
       },
     },
     async ({ scene, project }) => {
@@ -110,9 +112,11 @@ export function registerSceneReadTools(server: McpServer): void {
         "The parent must exist — an unknown parent path raises NODE_NOT_FOUND rather than " +
         "returning an empty list, so \"no children\" stays distinguishable from \"no such node\".",
       inputSchema: {
-        scene: z.string(),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
         parent: z.string().default(".").describe('Parent node path; "." is the root.'),
-        project: z.string().optional(),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
       },
     },
     async ({ scene, parent, project }) => {

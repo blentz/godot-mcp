@@ -57,10 +57,14 @@ export function registerSceneCreateTools(server: McpServer): void {
       description: "Create a new scene file with a single root node. Refuses to overwrite an existing file.",
       inputSchema: {
         scene: z.string().describe('Target path, e.g. "res://levels/One.tscn".'),
-        root_name: z.string(),
+        root_name: z.string().describe('Name for the root node, e.g. "One".'),
         root_type: z.string().default("Node2D").describe('Root node class, e.g. "Node2D", "Control".'),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, root_name, root_type, project, dry_run }) => {
@@ -79,10 +83,14 @@ export function registerSceneCreateTools(server: McpServer): void {
         "Save a copy of a scene under a new path (a scene variant). Edits made by other tools are written " +
         "immediately, so this tool exists only to branch a scene, and it refuses to overwrite the target.",
       inputSchema: {
-        scene: z.string(),
-        target: z.string().describe("New path for the copy."),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        scene: z.string().describe('Scene to copy, e.g. "res://scenes/Floor.tscn".'),
+        target: z.string().describe('New path for the copy, e.g. "res://scenes/Floor2.tscn".'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, target, project, dry_run }) => {

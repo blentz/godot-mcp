@@ -1,18 +1,37 @@
+import { GodotMcpError } from "../core/errors.js";
+
 export type ScriptLanguage = "csharp" | "gdscript";
 
 export function languageForPath(resPath: string): ScriptLanguage {
   return resPath.toLowerCase().endsWith(".cs") ? "csharp" : "gdscript";
 }
 
+const VALID_CSHARP_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Derive a C# class name from a script's file stem. A stem that begins with a digit or is empty
+ * (e.g. "3d_thing.cs", ".cs") cannot be turned into a valid identifier, and mangling it into one
+ * would silently hand back a name the caller never asked for. Refuse instead: the caller must
+ * pass `class_name` explicitly.
+ */
 export function classNameForPath(resPath: string): string {
   const file = resPath.split("/").pop() ?? resPath;
   const stem = file.replace(/\.[^.]+$/, "");
-  if (!stem.includes("_") && /^[A-Z]/.test(stem)) return stem;
-  return stem
-    .split("_")
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join("");
+  const name = !stem.includes("_") && /^[A-Z]/.test(stem)
+    ? stem
+    : stem
+        .split("_")
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join("");
+
+  if (!VALID_CSHARP_IDENTIFIER.test(name)) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `Cannot derive a valid C# identifier from the file stem of "${resPath}". Pass \`class_name\` explicitly.`
+    );
+  }
+  return name;
 }
 
 export interface TemplateArgs {

@@ -84,8 +84,10 @@ export function registerProjectTools(server: McpServer): void {
     {
       description: "Find Godot projects (directories containing project.godot) beneath a directory.",
       inputSchema: {
-        directory: z.string(),
-        max_depth: z.number().int().min(1).max(8).default(4),
+        directory: z.string().describe('Directory to search, e.g. "/home/user/projects".'),
+        max_depth: z.number().int().min(1).max(8).default(4).describe(
+          "How many directory levels below `directory` to search."
+        ),
       },
     },
     async ({ directory, max_depth }) => {
@@ -104,7 +106,11 @@ export function registerProjectTools(server: McpServer): void {
         "Report a project's name, main scene, feature tags, and file counts by kind. `features` is " +
         'the raw Godot literal as stored in project.godot, e.g. PackedStringArray("4.7", "C#"), not ' +
         "a parsed list.",
-      inputSchema: { project: z.string().optional() },
+      inputSchema: {
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+      },
     },
     async ({ project }) => {
       try {

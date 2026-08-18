@@ -15,11 +15,15 @@ export function registerNodeMoveTools(server: McpServer): void {
         'scenes, and absolute NodePath("/root/…") values, which address the live scene tree rather ' +
         "than this file. Check those by hand if the scene uses them.",
       inputSchema: {
-        scene: z.string(),
-        node: z.string(),
-        new_name: z.string(),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
+        new_name: z.string().describe('Name the node should have, e.g. "Brick2". Not a path.'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, node, new_name, project, dry_run }) => {
@@ -47,11 +51,15 @@ export function registerNodeMoveTools(server: McpServer): void {
         "scene uses them. Refuses to move the scene root, to move a node into its own descendant, or to " +
         "collide with an existing sibling name.",
       inputSchema: {
-        scene: z.string(),
-        node: z.string(),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
         new_parent: z.string().describe('Destination parent path; "." is the scene root.'),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, node, new_parent, project, dry_run }) => {

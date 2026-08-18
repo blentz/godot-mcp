@@ -41,7 +41,13 @@ export function registerNodePropertyTools(server: McpServer): void {
     "get_node_properties",
     {
       description: "Read a node's properties as raw Godot literals, exactly as stored in the scene file.",
-      inputSchema: { scene: z.string(), node: z.string(), project: z.string().optional() },
+      inputSchema: {
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+      },
     },
     async ({ scene, node, project }) => {
       try {
@@ -60,12 +66,19 @@ export function registerNodePropertyTools(server: McpServer): void {
         '.tscn file — "3", "Vector2(4, 5)", "Color(1, 0, 0, 1)", "\\"text\\"". Omit `value` to remove the property. ' +
         "This tool does not validate the property against the node's class; use validate_node_property for that.",
       inputSchema: {
-        scene: z.string(),
-        node: z.string(),
-        property: z.string(),
-        value: z.string().optional(),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
+        property: z.string().describe('Property name, e.g. "position", "energy".'),
+        value: z.string().optional().describe(
+          'Raw Godot literal exactly as it appears in a .tscn file, e.g. "3", "Vector2(4, 5)", ' +
+            '"Color(1, 0, 0, 1)", or "\\"some text\\"" (quotes included). Omit to remove the property.'
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, node, property, value, project, dry_run }) => {

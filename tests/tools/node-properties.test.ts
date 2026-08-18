@@ -68,6 +68,29 @@ describe("setNodeProperty", () => {
     expect(fs.readFileSync(path.join(root, "S.tscn"), "utf8")).toBe(SCENE);
   });
 
+  it("adds a property to a node that has none", async () => {
+    await setNodeProperty(root, scenePath, ".", "z_index", "1", false);
+    expect(fs.readFileSync(path.join(root, "S.tscn"), "utf8")).toBe(
+      `[gd_scene format=3]\n\n[node name="Root" type="Node2D"]\nz_index = 1\n\n[node name="Lamp" type="PointLight2D" parent="."]\nenergy = 0.5\nposition = Vector2(3, 4)\n`
+    );
+  });
+
+  it("removes the only property a node has", async () => {
+    const r = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-prop-solo-"));
+    try {
+      fs.writeFileSync(path.join(r, "project.godot"), "config_version=5\n");
+      const solo = `[gd_scene format=3]\n\n[node name="Root" type="Node2D"]\n\n[node name="Lamp" type="PointLight2D" parent="."]\nenergy = 0.5\n`;
+      fs.writeFileSync(path.join(r, "S.tscn"), solo);
+
+      await setNodeProperty(r, "res://S.tscn", "Lamp", "energy", null, false);
+      expect(fs.readFileSync(path.join(r, "S.tscn"), "utf8")).toBe(
+        `[gd_scene format=3]\n\n[node name="Root" type="Node2D"]\n\n[node name="Lamp" type="PointLight2D" parent="."]\n`
+      );
+    } finally {
+      fs.rmSync(r, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a blank line before the next [node] heading when adding a property (regression)", async () => {
     const SCENE2 = `[gd_scene format=3]
 

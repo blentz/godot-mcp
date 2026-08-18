@@ -60,4 +60,9 @@ describe("describeProject", () => {
       resources: 1,
     });
   });
+
+  it("reports null name and mainScene for a project.godot lacking them", async () => {
+    const bareRoot = path.join(root, "other");
+    expect(await describeProject(bareRoot)).toMatchObject({ name: null, mainScene: null });
+  });
 });

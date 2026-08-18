@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { languageForPath, classNameForPath, renderTemplate } from "../../src/scripts/templates.js";
+import { GodotMcpError } from "../../src/core/errors.js";
 
 describe("languageForPath", () => {
   it("recognises C#", () => expect(languageForPath("res://a/B.cs")).toBe("csharp"));
@@ -12,6 +13,26 @@ describe("classNameForPath", () => {
   });
   it("converts snake_case to PascalCase", () => {
     expect(classNameForPath("res://nodes/fire_grid_node.gd")).toBe("FireGridNode");
+  });
+
+  // classNameForPath must never emit an invalid C# identifier
+  it("refuses a file stem that cannot be a C# identifier", () => {
+    expect(() => classNameForPath("res://nodes/3d_thing.cs")).toThrow(/identifier/i);
+    expect(() => classNameForPath("res://nodes/.cs")).toThrow(/identifier/i);
+  });
+  it("refuses with a PARSE_FAILED error naming the file", () => {
+    try {
+      classNameForPath("res://nodes/3d_thing.cs");
+      expect.unreachable("expected classNameForPath to throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(GodotMcpError);
+      expect((e as GodotMcpError).code).toBe("PARSE_FAILED");
+      expect((e as GodotMcpError).message).toContain("res://nodes/3d_thing.cs");
+      expect((e as GodotMcpError).message).toContain("class_name");
+    }
+  });
+  it("accepts a stem that is already a valid identifier", () => {
+    expect(classNameForPath("res://nodes/FireGridNode.cs")).toBe("FireGridNode");
   });
 });
 

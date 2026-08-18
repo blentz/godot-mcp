@@ -62,6 +62,21 @@ function textOf(result: unknown): string {
   return content.map((c) => c.text ?? "").join("");
 }
 
+/**
+ * List every registered tool's name and JSON schema over the real MCP surface, so schema-shape
+ * tests exercise exactly what a connected client sees rather than parsing source.
+ */
+async function listToolsViaClient(): Promise<
+  Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }>
+> {
+  const client = await connectClient();
+  try {
+    return (await client.listTools()).tools;
+  } finally {
+    await client.close();
+  }
+}
+
 describe("server tool registration", () => {
   let client: Client;
   let names: string[];
@@ -88,6 +103,17 @@ describe("server tool registration", () => {
       expect(tool.description ?? "", `${tool.name} description`).not.toBe("");
       expect(tool.inputSchema.type, `${tool.name} schema`).toBe("object");
     }
+  });
+
+  // every schema field is documented — the schema IS the agent-facing documentation
+  it("every tool input field carries a description", async () => {
+    const undocumented: string[] = [];
+    for (const tool of await listToolsViaClient()) {
+      for (const [field, schema] of Object.entries(tool.inputSchema.properties ?? {})) {
+        if (!(schema as { description?: string }).description) undocumented.push(`${tool.name}.${field}`);
+      }
+    }
+    expect(undocumented).toEqual([]);
   });
 });
 

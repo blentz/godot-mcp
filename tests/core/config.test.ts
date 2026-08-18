@@ -71,6 +71,19 @@ describe("filesystem discovery", () => {
     expect(got).toContain("Godot_v4.7-stable_mono_linux.x86_64");
   });
 
+  it("falls back to PATH when no explicit, env, or vendored binary exists", () => {
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-test-bin-"));
+    try {
+      const bin = path.join(binDir, "godot");
+      fs.writeFileSync(bin, "#!/bin/sh\n");
+      fs.chmodSync(bin, 0o755);
+
+      expect(resolveBinaryPath({ env: { PATH: binDir }, projectRoot: null })).toBe(path.join(binDir, "godot"));
+    } finally {
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
   it("skips unreadable directories and continues discovery", () => {
     const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-test-unreadable-"));
     try {

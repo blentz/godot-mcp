@@ -154,7 +154,11 @@ export function registerProjectConfigTools(server: McpServer): void {
     "get_project_settings",
     {
       description: 'Read every project setting, keyed the way Godot names them, e.g. "application/config/name".',
-      inputSchema: { project: z.string().optional() },
+      inputSchema: {
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+      },
     },
     async ({ project }) => {
       try {
@@ -173,10 +177,20 @@ export function registerProjectConfigTools(server: McpServer): void {
         '"640", "\\"Pyro3\\"". Omit `value` to remove the setting. Creates the section if needed. ' +
         "Removing a key that does not exist succeeds without changing the file.",
       inputSchema: {
-        key: z.string().describe('e.g. "display/window/size/viewport_width".'),
-        value: z.string().optional(),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        key: z.string().describe(
+          'Setting key in "section/name" form, e.g. "display/window/size/viewport_width". A key with no ' +
+            'slash is stored at the top level, ahead of any [section].'
+        ),
+        value: z.string().optional().describe(
+          'Raw literal exactly as it appears in project.godot, e.g. "640", "\\"Pyro3\\"" (quotes included). ' +
+            "Omit to remove the setting."
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ key, value, project, dry_run }) => {
@@ -192,7 +206,11 @@ export function registerProjectConfigTools(server: McpServer): void {
     "list_autoloads",
     {
       description: "List autoload singletons: name, script path, and whether it is registered as a singleton.",
-      inputSchema: { project: z.string().optional() },
+      inputSchema: {
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+      },
     },
     async ({ project }) => {
       try {
@@ -208,11 +226,17 @@ export function registerProjectConfigTools(server: McpServer): void {
     {
       description: "Register an autoload. Registers it as a singleton unless `singleton` is false.",
       inputSchema: {
-        name: z.string(),
+        name: z.string().describe('Autoload name, e.g. "GameState". This becomes the global variable name.'),
         path: z.string().describe('Script or scene path, e.g. "res://autoload/GameState.cs".'),
-        singleton: z.boolean().default(true),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        singleton: z.boolean().default(true).describe(
+          'Register with the "*" singleton marker Godot uses for autoloads, rather than as a plain preload.'
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ name, path: scriptPath, singleton, project, dry_run }) => {
@@ -231,9 +255,13 @@ export function registerProjectConfigTools(server: McpServer): void {
         "Remove an autoload registration. Removing a name that is not registered succeeds without " +
         "changing the file.",
       inputSchema: {
-        name: z.string(),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        name: z.string().describe('Autoload name to remove, e.g. "GameState".'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ name, project, dry_run }) => {
@@ -251,7 +279,11 @@ export function registerProjectConfigTools(server: McpServer): void {
       description:
         "List input actions with their raw definitions. Read-only: writing input events is deferred until " +
         "Godot's InputEvent serialization has been probed rather than guessed.",
-      inputSchema: { project: z.string().optional() },
+      inputSchema: {
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+      },
     },
     async ({ project }) => {
       try {

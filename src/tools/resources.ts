@@ -69,9 +69,15 @@ export function registerResourceTools(server: McpServer): void {
       inputSchema: {
         path: z.string().describe('Target path, e.g. "res://data/Tuning.tres".'),
         type: z.string().describe('Resource class, e.g. "Resource", "Environment".'),
-        properties: z.record(z.string()).optional(),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        properties: z.record(z.string()).optional().describe(
+          'Property name to raw Godot literal, e.g. { "gravity": "9.8", "clear_color": "Color(0, 0, 0, 1)" }.'
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ path: resPath, type, properties, project, dry_run }) => {
@@ -92,7 +98,12 @@ export function registerResourceTools(server: McpServer): void {
       description:
         "Read a file's Godot UID from its .uid sidecar or its resource header. Reports source \"none\" when " +
         "the file has no UID; this tool never generates one.",
-      inputSchema: { path: z.string(), project: z.string().optional() },
+      inputSchema: {
+        path: z.string().describe('File path, e.g. "res://art/player.png", "res://scenes/Floor.tscn".'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+      },
     },
     async ({ path: resPath, project }) => {
       try {

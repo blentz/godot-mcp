@@ -14,13 +14,19 @@ export function registerSceneEditTools(server: McpServer): void {
         "Add a node to a scene as the last child of `parent`. Property values are raw Godot literals, " +
         'exactly as they appear in a .tscn file: "3", "Vector2(4, 5)", "\\"some text\\"".',
       inputSchema: {
-        scene: z.string(),
-        name: z.string(),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        name: z.string().describe('Name for the new node, e.g. "Brick".'),
         type: z.string().describe('Node class, e.g. "Sprite2D".'),
         parent: z.string().default(".").describe('Parent node path; "." is the root.'),
-        properties: z.record(z.string()).optional().describe("Property name to raw Godot literal."),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        properties: z.record(z.string()).optional().describe(
+          'Property name to raw Godot literal, e.g. { "position": "Vector2(4, 5)", "text": "\\"some text\\"" }.'
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, name, type, parent, properties, project, dry_run }) => {
@@ -57,10 +63,14 @@ export function registerSceneEditTools(server: McpServer): void {
         "blanking a property is a data decision this tool has no basis to make — those are " +
         "reported back as danglingNodePaths for the caller to handle.",
       inputSchema: {
-        scene: z.string(),
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
         node: z.string().describe('Node path, e.g. "Walls/Brick".'),
-        project: z.string().optional(),
-        dry_run: z.boolean().default(false),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        dry_run: z.boolean().default(false).describe(
+          "Return the diff without writing the file when true."
+        ),
       },
     },
     async ({ scene, node, project, dry_run }) => {
