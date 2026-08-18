@@ -9,28 +9,48 @@
  * present. Set to a real Godot 4.7+ binary, the block actually executes. A skipped test that has
  * never once been run is not evidence of anything, so both modes must be run and reported.
  *
- * None of the six cases below needs .NET/dotnet (no C# script, no autoload written in C#), so
- * there is no separate `hasDotnet` gate in this file — build_csharp/run_tests already have their
- * own parser-level coverage elsewhere, and this file's job is only to prove the GDScript/shader/
- * run/docs paths against the real engine.
+ * The GDScript/shader/run/docs cases below need no .NET. The BUILD cases at the bottom of this
+ * file do, and they exist because the original version of this file excluded both build tools on
+ * the reasoning that "no dotnet-gated cases were needed" — which missed that
+ * `build_godot_artifacts` is GODOT-gated, not dotnet-gated, and that exclusion is precisely what
+ * let a tool that could never succeed ship. They carry their own additional `hasDotnet` gate.
  */
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { validateScript, checkShaders } from "../../src/tools/validate.js";
 import { runProject } from "../../src/tools/run.js";
 import { getClassDoc } from "../../src/tools/docs.js";
+import { buildCsharp, buildGodotArtifacts } from "../../src/tools/build.js";
 
 const GODOT = process.env.GODOT_TEST_BINARY ?? "";
 const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
 const d = hasGodot ? describe : describe.skip;
+
+function dotnetPresent(): boolean {
+  try {
+    execFileSync("dotnet", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const hasDotnet = hasGodot && dotnetPresent();
+const dnet = hasDotnet ? describe : describe.skip;
 
 if (!hasGodot) {
   // eslint-disable-next-line no-console
   console.log(
     "[tier-b integration] GODOT_TEST_BINARY not set (or does not exist) — skipping. Set it to a " +
       "real Godot 4.7+ binary to run this block; see README.md."
+  );
+} else if (!hasDotnet) {
+  // eslint-disable-next-line no-console
+  console.log(
+    "[tier-b integration] `dotnet` not on PATH — skipping the C# build cases only. The rest of " +
+      "this file still runs against the real Godot binary."
   );
 }
 
@@ -256,6 +276,176 @@ d("Tier B against a real Godot binary", () => {
 
       fs.rmSync(root, { recursive: true, force: true });
       fs.rmSync(cacheRoot, { recursive: true, force: true });
+    },
+    180_000
+  );
+});
+
+/**
+ * Real-binary coverage for the two build tools.
+ *
+ * `build_godot_artifacts` is the reason this block exists. Parser-level tests could never have
+ * caught either of its defects, because both were about what the real engine does: it never
+ * terminates without `--quit` (`--build-solutions` implies `--editor`), and what it prints on a
+ * failed build is Godot's own `ERROR:` lines on stderr, not MSBuild diagnostics on stdout. Both
+ * were found by running it, and neither by reading it.
+ *
+ * The C# fixture pins `Godot.NET.Sdk/4.7.0` to match the 4.7 binary this whole file is gated on.
+ * A first run needs the SDK package available (cache or network); after that it is offline.
+ */
+function writeCsharpProject(root: string, name: string, source: string): void {
+  fs.writeFileSync(
+    path.join(root, "project.godot"),
+    `config_version=5\n\n[application]\n\nconfig/name="${name}"\n\n[dotnet]\n\nproject/assembly_name="${name}"\n`
+  );
+  fs.writeFileSync(
+    path.join(root, `${name}.csproj`),
+    `<Project Sdk="Godot.NET.Sdk/4.7.0">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n    <EnableDynamicLoading>true</EnableDynamicLoading>\n  </PropertyGroup>\n</Project>\n`
+  );
+  fs.writeFileSync(path.join(root, "Probe.cs"), source);
+}
+
+const GOOD_CS = `using Godot;
+
+public partial class Probe : Node
+{
+    public override void _Ready()
+    {
+        GD.Print("ok");
+    }
+}
+`;
+
+// CS0029: cannot implicitly convert string to int. A real compile error with a real location.
+const BAD_CS = `using Godot;
+
+public partial class Probe : Node
+{
+    public override void _Ready()
+    {
+        int x = "not an int";
+    }
+}
+`;
+
+dnet("Tier B build tools against a real Godot binary and a real dotnet", () => {
+  it(
+    "build_godot_artifacts finishes promptly and reports success on a project that builds cleanly",
+    async () => {
+      const root = freshProject("artifacts-good");
+      writeCsharpProject(root, "artifactsgood", GOOD_CS);
+
+      const report = await buildGodotArtifacts(root, { binary: GODOT, timeoutMs: 180_000 });
+
+      expect(report.timedOut).toBeFalsy();
+      expect(report.findings).toEqual([]);
+      expect(report.ok).toBe(true);
+      // The point of `--quit`. Without it this run does not terminate at all: measured against
+      // this same binary, `--build-solutions` alone was still going at a 25s cap (exit 124) while
+      // `--build-solutions --quit` exited 0 immediately (capability matrix P21). A generous bound
+      // rather than a tight one — the assertion is "returns promptly", not "returns in N ms".
+      expect(report.durationMs).toBeLessThan(120_000);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    180_000
+  );
+
+  it(
+    "build_godot_artifacts reports the engine-level failure Godot prints to stderr, not an empty findings list",
+    async () => {
+      const root = freshProject("artifacts-bad");
+      writeCsharpProject(root, "artifactsbad", BAD_CS);
+
+      const report = await buildGodotArtifacts(root, { binary: GODOT, timeoutMs: 180_000 });
+
+      expect(report.timedOut).toBeFalsy();
+      expect(report.ok).toBe(false);
+      // Routed through the MSBuild-from-stdout summariser this was structurally always `[]`, and
+      // `ok` collapsed to `exitCode === 0` — the module's own "an exit code never decides the
+      // verdict alone" rule, violated.
+      expect(report.findings.length).toBeGreaterThan(0);
+      expect(report.findings.some((f) => /build callback failed/i.test(f.message))).toBe(true);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    180_000
+  );
+
+  it(
+    "build_csharp reports a real compiler diagnostic with file, line, column and code",
+    async () => {
+      const root = freshProject("csharp-bad");
+      writeCsharpProject(root, "csharpbad", BAD_CS);
+
+      const report = await buildCsharp(root, { timeoutMs: 180_000 });
+
+      expect(report.timedOut).toBeFalsy();
+      expect(report.ok).toBe(false);
+      const cs0029 = report.findings.find((f) => f.code === "CS0029");
+      expect(cs0029).toBeDefined();
+      expect(cs0029?.severity).toBe("error");
+      expect(cs0029?.file).toBe(path.join(root, "Probe.cs"));
+      expect(cs0029?.line).toBe(7);
+      expect(cs0029?.column).toBeGreaterThan(0);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    180_000
+  );
+
+  it(
+    "build_csharp reports success with no findings on a project that compiles",
+    async () => {
+      const root = freshProject("csharp-good");
+      writeCsharpProject(root, "csharpgood", GOOD_CS);
+
+      const report = await buildCsharp(root, { timeoutMs: 180_000 });
+
+      expect(report.timedOut).toBeFalsy();
+      expect(report.findings.filter((f) => f.severity === "error")).toEqual([]);
+      expect(report.ok).toBe(true);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    180_000
+  );
+});
+
+/**
+ * The non-.NET case, deliberately separate: it needs a Godot that is NOT a mono build, which the
+ * gated GODOT_TEST_BINARY is required to be. `godot` on PATH is the usual stock distro build, so
+ * this case runs only when one is present AND is genuinely non-.NET — otherwise it is skipped
+ * rather than asserted on the wrong binary.
+ */
+function nonMonoGodotOnPath(): string | null {
+  try {
+    const out = execFileSync("godot", ["--version"], { encoding: "utf8" });
+    if (/\.mono\./.test(out)) return null;
+    if (!/^\d+\.\d+/m.test(out)) return null;
+    return execFileSync("sh", ["-c", "command -v godot"], { encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+}
+const NON_MONO = hasDotnet ? nonMonoGodotOnPath() : null;
+const nonmono = NON_MONO !== null ? describe : describe.skip;
+
+nonmono("build_godot_artifacts against a NON-.NET Godot", () => {
+  it(
+    "refuses with NOT_MONO_BINARY rather than reporting a clean build it never performed",
+    async () => {
+      const root = freshProject("artifacts-nonmono");
+      writeCsharpProject(root, "artifactsnonmono", BAD_CS);
+
+      // Measured: a stock 4.7.1 non-.NET build given `--build-solutions --quit` on this very
+      // project ignores the flag, opens the editor, and exits 0 with an empty stderr — so a tool
+      // that trusts the run would report `ok:true, findings:[]` for C# that does not compile.
+      await expect(buildGodotArtifacts(root, { binary: NON_MONO!, timeoutMs: 180_000 })).rejects.toMatchObject({
+        code: "NOT_MONO_BINARY",
+      });
+
+      fs.rmSync(root, { recursive: true, force: true });
     },
     180_000
   );
