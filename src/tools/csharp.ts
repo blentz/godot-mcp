@@ -60,15 +60,24 @@ export interface ScriptInfoReport extends ToolReport {
   assemblyBuilt: boolean;
 }
 
+/**
+ * Capability matrix P26 (measured): Godot only ever loads the **Debug** build of a C# assembly.
+ * A project built with `dotnet build -c Release` and no matching Debug build reports this exact
+ * same empty result — a real, present, loadable-by-.NET `.dll` on disk that Godot still cannot
+ * use. `build_csharp` (bare `dotnet build`, no `-c` flag) and `build_godot_artifacts`
+ * (`--build-solutions`, per P26) both build Debug, so naming them is the actual remedy, not a
+ * guess — a user who just watched a Release build succeed has no way to know Godot disagrees
+ * unless the message says so.
+ */
 function buildAssemblyNotBuiltFinding(scriptPath: string): Finding {
   return {
     severity: "error",
     source: "csharp",
     message:
-      `C# assembly not built for ${scriptPath}: Godot's introspection succeeded but reported an ` +
-      `empty base type, properties, signals, and methods — the exact shape a script with no ` +
-      `built assembly produces, indistinguishable at face value from one that genuinely exports ` +
-      `nothing. Run build_csharp (or build_godot_artifacts) first, then retry.`,
+      `C# assembly not built for ${scriptPath}: Godot only loads the Debug build of a C# assembly ` +
+      `(capability matrix P26) — a Release-only build reports this exact same empty result even ` +
+      `though its .dll exists on disk. Run build_csharp or build_godot_artifacts (both build ` +
+      `Debug) so a Debug assembly exists, then retry.`,
     file: scriptPath,
     line: null,
     column: null,
@@ -303,12 +312,19 @@ export interface ScriptInfoOptions {
  *
  * There is deliberately no filesystem short-circuit here. An earlier version of this function used
  * `detectAssembly` (which only ever inspects `.godot/mono/temp/bin/Debug`) to skip spawning Godot
- * for a `.cs` script it believed had no built assembly. That is provably wrong for a project built
- * `-c Release`, built through the editor's Release export configuration, or with a custom
- * `BaseOutputPath` — `bin/Debug` is empty, the assembly is not, and the skip reported
- * ASSEMBLY_NOT_BUILT for a script that loads perfectly fine (review Finding 2, Major; controller
- * ruling: delete the short-circuit, always spawn). The live run through `summariseScriptInfo` is
- * authoritative and must never be suppressed by a filesystem heuristic that can disagree with it.
+ * for a `.cs` script it believed had no built assembly (review Finding 2, Major; controller ruling:
+ * delete the short-circuit, always spawn). The `-c Release`-only case that originally motivated
+ * that ruling turned out NOT to be a counterexample: P26 (capability matrix, measured) establishes
+ * that Godot itself only ever loads the Debug build, so a Release-only project genuinely does
+ * report the empty result — `detectAssembly` happened to land on the right verdict there, but only
+ * because `bin/Debug` is the one directory it happens to check, not because it understands Godot's
+ * loading rule. The ruling stands regardless: `detectAssembly` is a filesystem heuristic
+ * re-deriving a rule Godot itself enforces, and asking Godot directly is strictly more accurate
+ * than re-implementing that rule from outside it — a stale `.dll` left over in `bin/Debug`, or a
+ * build output redirected via a custom `BaseOutputPath` `detectAssembly` never looks at, are the
+ * kinds of divergence a duplicated heuristic cannot see coming. The live run through
+ * `summariseScriptInfo` is authoritative and must never be suppressed by a filesystem check
+ * standing in for it.
  */
 export async function getScriptInfo(
   projectRoot: string,

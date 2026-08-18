@@ -120,6 +120,25 @@ describe("summariseScriptInfo — Finding 4: a timeout always explains itself", 
   });
 });
 
+// Fix round 2, capability matrix P26 (measured): Godot only ever loads the Debug build of a C#
+// assembly, so a Release-only build reports this exact same empty result even though its .dll is
+// right there on disk. A user who just watched `dotnet build -c Release` succeed has no way to
+// guess why the tool disagrees unless the message names the actual cause (Debug-only loading) and
+// the actual remedy (build_csharp / build_godot_artifacts, which both build Debug) — pinned here
+// rather than left to the looser "mentions the word assembly" check the brief's own test uses.
+describe("summariseScriptInfo — P26: ASSEMBLY_NOT_BUILT names Debug as the cause and remedy", () => {
+  it("pins the ASSEMBLY_NOT_BUILT message to the measured Debug-only cause and remedy", () => {
+    const r = summariseScriptInfo(R(UNBUILT), "godot", "res://nodes/FireGridNode.cs");
+    const finding = r.findings.find((f) => f.code === "ASSEMBLY_NOT_BUILT");
+    expect(finding).toBeDefined();
+    expect(finding?.message).toMatch(/\bDebug\b/);
+    expect(finding?.message).toMatch(/build_csharp/);
+    expect(finding?.message).toMatch(/build_godot_artifacts/);
+    // Keep it factual: no speculation about export presets or other unmeasured configurations.
+    expect(finding?.message).not.toMatch(/export preset/i);
+  });
+});
+
 // Fix round 1, review Finding 6 (Minor): the empty-base-type guard was C#-only, so a `.gd` (or
 // extensionless) path with an empty base type reported ok:true with no findings — an empty base
 // type means introspection produced nothing useful regardless of language.
@@ -168,15 +187,19 @@ ${runBody}
 }
 
 describe("getScriptInfo — Finding 2: always spawns, never trusts detectAssembly alone", () => {
-  it("spawns Godot even when detectAssembly's bin/Debug heuristic says the assembly is unbuilt (e.g. a Release build)", async () => {
+  it("spawns Godot even when detectAssembly's bin/Debug heuristic says the assembly is unbuilt", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-csharp-fastpath-"));
     fs.writeFileSync(path.join(root, "project.godot"), "config_version=5\n");
     fs.writeFileSync(path.join(root, "Game.csproj"), "<Project/>\n");
     fs.writeFileSync(path.join(root, "Foo.cs"), "public partial class Foo : Node {}\n");
     // Deliberately NO .godot/mono/temp/bin/Debug directory at all — detectAssembly(root) is false
-    // here even though the fake binary below proves (as a real Release-built project would) that
-    // the assembly is in fact built and the script loads fine. Before the fix, the short-circuit
-    // returned ASSEMBLY_NOT_BUILT here without ever invoking this binary for the real run.
+    // here. NOTE (P26 correction): a real `-c Release`-only build is NOT an example of this —
+    // Godot only ever loads Debug, so a Release-only project genuinely reports empty, and
+    // detectAssembly's verdict would in fact be right there. What this fixture stands in for is
+    // the general case detectAssembly cannot see at all: a build output it never checks (e.g. a
+    // custom BaseOutputPath), where the real spawn below is the only way to know the truth. Before
+    // the fix, the short-circuit returned ASSEMBLY_NOT_BUILT here without ever invoking this
+    // binary for the real run — regardless of which of these cases it actually was.
     const bin = writeFakeGodot(
       root,
       "4.7.0.stable.mono.official",
