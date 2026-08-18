@@ -68,7 +68,9 @@ describe("removeNodeAndDescendants", () => {
   it("removes the node and everything beneath it", () => {
     const blocks = parseSceneFile(SCENE);
     const removed = removeNodeAndDescendants(blocks, "Walls");
-    expect(removed).toBe(2);
+    expect(removed.blocksRemoved).toBe(2);
+    expect(removed.connectionsRemoved).toBe(0);
+    expect(removed.danglingNodePaths).toEqual([]);
     const tree = buildNodeTree(parseSceneFile(serializeSceneFile(blocks)));
     expect(tree.map((n) => n.path)).toEqual(["."]);
   });
@@ -80,8 +82,41 @@ describe("removeNodeAndDescendants", () => {
     expect(tree.map((n) => n.path)).toEqual([".", "Walls"]);
   });
 
-  it("returns 0 for an unknown path", () => {
+  it("returns all-zero counts for an unknown path", () => {
     const blocks = parseSceneFile(SCENE);
-    expect(removeNodeAndDescendants(blocks, "Nope")).toBe(0);
+    expect(removeNodeAndDescendants(blocks, "Nope")).toEqual({
+      blocksRemoved: 0,
+      connectionsRemoved: 0,
+      danglingNodePaths: [],
+    });
+  });
+
+  it("removes [connection] blocks referencing the deleted subtree", () => {
+    const SCENE_WITH_CONNECTION = `[gd_scene format=3]
+
+[node name="Root" type="Node2D"]
+
+[node name="Btn" type="Button" parent="."]
+
+[connection signal="pressed" from="Btn" to="." method="_on_pressed"]
+`;
+    const blocks = parseSceneFile(SCENE_WITH_CONNECTION);
+    const removed = removeNodeAndDescendants(blocks, "Btn");
+    expect(serializeSceneFile(blocks)).not.toContain("[connection");
+    expect(removed.connectionsRemoved).toBe(1);
+  });
+
+  it("reports NodePath values left dangling rather than editing them", () => {
+    const SCENE_WITH_NODEPATH = `[gd_scene format=3]
+
+[node name="Root" type="Node2D"]
+target = NodePath("Btn")
+
+[node name="Btn" type="Button" parent="."]
+`;
+    const blocks = parseSceneFile(SCENE_WITH_NODEPATH);
+    const removed = removeNodeAndDescendants(blocks, "Btn");
+    expect(removed.danglingNodePaths).toContain("Btn");
+    expect(serializeSceneFile(blocks)).toContain('NodePath("Btn")');
   });
 });

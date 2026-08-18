@@ -1,8 +1,9 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getAttr, getEntry } from "../scene/model.js";
-import { buildNodeTree, childrenOf, resolveExtResource } from "../scene/tree.js";
+import { buildNodeTree, childrenOf, findNode, resolveExtResource } from "../scene/tree.js";
 import { readSceneFile } from "../scene/io.js";
+import { GodotMcpError } from "../core/errors.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
 export interface ExtResourceSummary {
@@ -70,6 +71,12 @@ export async function listNodesUnder(
   const blocks = await readSceneFile(projectRoot, resPath);
   const summary = buildSceneSummary(resPath, blocks);
   const tree = buildNodeTree(blocks);
+  // "." is the scene root and always exists, even when the root has no children — distinct
+  // from a genuinely unknown parent path, which must be reported rather than silently treated
+  // as "no children".
+  if (!findNode(tree, parentPath)) {
+    throw new GodotMcpError("NODE_NOT_FOUND", `No node at "${parentPath}" in ${resPath}.`);
+  }
   const wanted = new Set(childrenOf(tree, parentPath).map((n) => n.path));
   return summary.nodes.filter((n) => wanted.has(n.path));
 }
@@ -98,7 +105,10 @@ export function registerSceneReadTools(server: McpServer): void {
   server.registerTool(
     "list_nodes",
     {
-      description: "List the direct children of a node in a scene. Use '.' for the scene root.",
+      description:
+        "List the direct children of a node in a scene. Use '.' for the scene root. " +
+        "The parent must exist — an unknown parent path raises NODE_NOT_FOUND rather than " +
+        "returning an empty list, so \"no children\" stays distinguishable from \"no such node\".",
       inputSchema: {
         scene: z.string(),
         parent: z.string().default(".").describe('Parent node path; "." is the root.'),

@@ -18,11 +18,19 @@ script = ExtResource("1_x")
 
 let root: string;
 
+const S = `[gd_scene format=3]
+
+[node name="Root" type="Node2D"]
+
+[node name="Leaf" type="Node2D" parent="."]
+`;
+
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-read-"));
   fs.writeFileSync(path.join(root, "project.godot"), "config_version=5\n");
   fs.mkdirSync(path.join(root, "scenes"));
   fs.writeFileSync(path.join(root, "scenes", "Floor.tscn"), SCENE);
+  fs.writeFileSync(path.join(root, "S.tscn"), S);
 });
 
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -57,5 +65,13 @@ describe("listNodesUnder", () => {
   it("lists the root's children for '.'", async () => {
     const children = await listNodesUnder(root, "res://scenes/Floor.tscn", ".");
     expect(children.map((n) => n.name)).toEqual(["Walls"]);
+  });
+
+  it("raises NODE_NOT_FOUND for a parent that does not exist", async () => {
+    await expect(listNodesUnder(root, "res://S.tscn", "Nope")).rejects.toMatchObject({ code: "NODE_NOT_FOUND" });
+  });
+
+  it("returns an empty array for a real node with no children", async () => {
+    expect(await listNodesUnder(root, "res://S.tscn", "Leaf")).toEqual([]);
   });
 });

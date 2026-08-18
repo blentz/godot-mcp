@@ -89,6 +89,16 @@ describe("setProjectSetting", () => {
     expect(fs.readFileSync(path.join(root, "project.godot"), "utf8")).toBe(PROJECT);
   });
 
+  it("removing a setting that does not exist reports changed:false", async () => {
+    const r = await setProjectSetting(root, "application/config/nope", null, false);
+    expect(r.changed).toBe(false);
+  });
+
+  it("removing a setting that exists reports changed:true", async () => {
+    const r = await setProjectSetting(root, "application/config/name", null, false);
+    expect(r.changed).toBe(true);
+  });
+
   it("writes the exact bytes Godot would for a brand-new section's first key (regression)", async () => {
     // Godot writes a blank line between a fresh section heading and its first key. That blank
     // belongs to the section's own layout, not to a separator between blocks, so it must stay

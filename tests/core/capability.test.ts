@@ -2,7 +2,9 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectDisplay, detectCsproj, detectAssembly, requireMonoForCsharp } from "../../src/core/capability.js";
+import {
+  detectDisplay, detectCsproj, detectAssembly, requireMonoForCsharp, describeEnvironment,
+} from "../../src/core/capability.js";
 import { GodotMcpError } from "../../src/core/errors.js";
 
 describe("detectDisplay", () => {
@@ -69,5 +71,21 @@ describe("requireMonoForCsharp", () => {
 
   it("permits a GDScript-only project on any binary", () => {
     expect(() => requireMonoForCsharp({ ...base, isMono: false, hasCsproj: false })).not.toThrow();
+  });
+});
+
+describe("describeEnvironment", () => {
+  let root: string;
+
+  beforeAll(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cap-env-"));
+    fs.writeFileSync(path.join(root, "project.godot"), "config_version=5\n");
+  });
+
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it("reports version null when the binary is not Godot", async () => {
+    const env = await describeEnvironment({ explicitBinary: "/bin/echo", explicitProject: root });
+    expect(env.version).toBe(null);
   });
 });

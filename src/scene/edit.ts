@@ -35,14 +35,49 @@ export function insertNodeBlock(blocks: SceneBlock[], block: SceneBlock): void {
   blocks.splice(at, 0, block);
 }
 
-export function removeNodeAndDescendants(blocks: SceneBlock[], nodePath: string): number {
+export interface RemoveNodeResult {
+  /** Count of node blocks removed: the target plus every descendant. */
+  blocksRemoved: number;
+  /** Count of [connection] blocks removed because their `from` or `to` named the deleted
+   * subtree — matching what Godot's own editor does when a node is deleted. */
+  connectionsRemoved: number;
+  /** NodePath("…") values (in blocks that survive) that named the deleted subtree. These are
+   * left untouched — blanking a property is a data decision this function has no basis to
+   * make — and reported instead so the caller can act on them. */
+  danglingNodePaths: string[];
+}
+
+export function removeNodeAndDescendants(blocks: SceneBlock[], nodePath: string): RemoveNodeResult {
   const tree = buildNodeTree(blocks);
   const target = findNode(tree, nodePath);
-  if (!target) return 0;
+  if (!target) return { blocksRemoved: 0, connectionsRemoved: 0, danglingNodePaths: [] };
 
   const doomed = new Set([target.blockIndex, ...descendantsOf(tree, nodePath).map((n) => n.blockIndex)]);
+  const blocksRemoved = doomed.size;
+
+  let connectionsRemoved = 0;
+  blocks.forEach((block, i) => {
+    if (doomed.has(i) || block.type !== "connection") return;
+    const from = getAttr(block, "from");
+    const to = getAttr(block, "to");
+    if ((from !== null && matchesPath(from, nodePath)) || (to !== null && matchesPath(to, nodePath))) {
+      doomed.add(i);
+      connectionsRemoved++;
+    }
+  });
+
+  const danglingNodePaths = new Set<string>();
+  blocks.forEach((block, i) => {
+    if (doomed.has(i)) return;
+    for (const entry of entriesOf(block)) {
+      for (const m of entry.value.matchAll(NODE_PATH)) {
+        if (matchesPath(m[1], nodePath)) danglingNodePaths.add(m[1]);
+      }
+    }
+  });
+
   for (const i of [...doomed].sort((a, b) => b - a)) blocks.splice(i, 1);
-  return doomed.size;
+  return { blocksRemoved, connectionsRemoved, danglingNodePaths: [...danglingNodePaths] };
 }
 
 /**

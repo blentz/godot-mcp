@@ -17,6 +17,19 @@ export interface Environment {
   assemblyBuilt: boolean;
 }
 
+/**
+ * Whether a parsed `--version` string looks like something Godot itself would print: a numeric
+ * `major.minor` (optionally `.patch`), followed by a build channel — `stable`, `beta`, `rc`, or
+ * `dev`, each optionally followed by digits (e.g. `beta1`, `dev6`). Anything else — including
+ * whatever an unrelated binary prints for `--version` — is not a Godot version, and callers must
+ * see `version: null` (the existing "unknown" contract) rather than nonsense reported as fact.
+ */
+const GODOT_VERSION = /^\d+\.\d+(?:\.\d+)?\.(?:stable|beta\d*|rc\d*|dev\d*)\b/;
+
+function looksLikeGodotVersion(v: string): boolean {
+  return GODOT_VERSION.test(v);
+}
+
 export function detectDisplay(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
 }
@@ -68,8 +81,13 @@ export async function describeEnvironment(opts: {
     try {
       const { stdout } = await execFileAsync(binaryPath, ["--version"], { timeout: 20_000 });
       const parsed = parseVersionString(stdout.split("\n").filter(Boolean).pop() ?? "");
-      version = parsed.version;
-      isMono = parsed.isMono;
+      // A binary that isn't Godot at all can still print SOMETHING for --version (e.g. /bin/echo
+      // just echoes its argument back). parseVersionString only rules out empty output; validate
+      // the shape here so an unrelated binary reports as "unknown" rather than as a real version.
+      if (parsed.version !== null && looksLikeGodotVersion(parsed.version)) {
+        version = parsed.version;
+        isMono = parsed.isMono;
+      }
     } catch {
       version = null;
     }

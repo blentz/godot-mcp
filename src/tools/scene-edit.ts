@@ -50,7 +50,12 @@ export function registerSceneEditTools(server: McpServer): void {
   server.registerTool(
     "delete_node",
     {
-      description: "Delete a node and all of its descendants from a scene.",
+      description:
+        "Delete a node and all of its descendants from a scene. Also removes any [connection] " +
+        "blocks whose from/to names the deleted subtree, matching what Godot's own editor does. " +
+        "Does NOT edit NodePath(\"…\") property values that referenced the deleted subtree — " +
+        "blanking a property is a data decision this tool has no basis to make — those are " +
+        "reported back as danglingNodePaths for the caller to handle.",
       inputSchema: {
         scene: z.string(),
         node: z.string().describe('Node path, e.g. "Walls/Brick".'),
@@ -63,11 +68,16 @@ export function registerSceneEditTools(server: McpServer): void {
         const root = requireProjectRoot(project);
         const blocks = await readSceneFile(root, scene);
         const removed = removeNodeAndDescendants(blocks, node);
-        if (removed === 0) {
+        if (removed.blocksRemoved === 0) {
           throw new GodotMcpError("NODE_NOT_FOUND", `No node at "${node}" in ${scene}.`);
         }
         const result = await writeSceneFile(root, scene, blocks, dry_run);
-        return ok({ ...result, removedBlocks: removed });
+        return ok({
+          ...result,
+          blocksRemoved: removed.blocksRemoved,
+          connectionsRemoved: removed.connectionsRemoved,
+          danglingNodePaths: removed.danglingNodePaths,
+        });
       } catch (e) {
         return fail(e);
       }

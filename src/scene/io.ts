@@ -8,6 +8,9 @@ import { parseSceneFile, serializeSceneFile, type SceneBlock } from "./model.js"
 export interface WriteResult {
   path: string;
   written: boolean;
+  /** True when the serialized text differs from what is currently on disk. Under dry_run this
+   * reports whether a real write WOULD change the file, computed the same way. */
+  changed: boolean;
   /** Unified diff when dryRun was requested; null when the write actually happened. */
   diff: string | null;
 }
@@ -119,13 +122,14 @@ export async function writeTextFile(
 ): Promise<WriteResult> {
   const abs = resolveInProject(projectRoot, resPath);
   await assertRealPathInside(projectRoot, abs, resPath);
+  const before = await readOrEmpty(abs);
+  const changed = before !== text;
   if (dryRun) {
-    const before = await readOrEmpty(abs);
-    return { path: resPath, written: false, diff: renderDiff(resPath, before, text) };
+    return { path: resPath, written: false, changed, diff: renderDiff(resPath, before, text) };
   }
   await fs.mkdir(path.dirname(abs), { recursive: true });
   await fs.writeFile(abs, text, "utf8");
-  return { path: resPath, written: true, diff: null };
+  return { path: resPath, written: true, changed, diff: null };
 }
 
 export async function writeSceneFile(
