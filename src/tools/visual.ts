@@ -1,6 +1,18 @@
-import type { RunResult } from "../cli/process.js";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { runProcess, type RunResult } from "../cli/process.js";
 import { parseBothStreams, parseGodotOutput, type Finding } from "../cli/parse.js";
 import { collectMarkers } from "../cli/markers.js";
+import { requireGodot } from "../cli/godot.js";
+import { resolveInProject } from "../core/paths.js";
+import { GodotMcpError } from "../core/errors.js";
+import { getProjectSettings } from "./project-config.js";
+import { unquote } from "../scene/model.js";
+import { existsInProject } from "../scene/io.js";
+import { ok, fail, requireProjectRoot } from "./shared.js";
 import { baseReport, type ToolReport } from "./report.js";
 
 /**
@@ -416,4 +428,260 @@ export function summariseScreenshot(
     looksBlank,
     displayAvailable,
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// capture_screenshot
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Absolute path to the runtime helper GDScript, resolved relative to THIS module rather than
+ * process.cwd() — same reasoning as SCRIPT_INFO_SCRIPT/PROPERTY_CHECK_SCRIPT in csharp.ts: both
+ * `src/tools/visual.ts` and its compiled `dist/tools/visual.js` sit two directories below the
+ * repo root, so the same "../../scripts/runtime/…" climb finds the file whether tests run
+ * against source or the published build runs against dist.
+ */
+const CAPTURE_SCRIPT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "scripts",
+  "runtime",
+  "capture.gd"
+);
+
+/**
+ * `scene` and `out` are both echoed into capture.gd's marker stream (MCP_SHOT_SCENE, MCP_SHOT_WROTE)
+ * via env vars — a newline in either fabricates extra lines that look like real markers, the same
+ * injection vector csharp.ts's NO_NEWLINE_RE guards against. Task 1's parser hardened against a
+ * forged marker's CONTENT (anchoring on genuine markers by name, never trusting index 0 blindly);
+ * this is the separate defense at the boundary that stops the injection from being attempted at
+ * all, and per this project's history of the same defect shipping fixed-at-one-site four times
+ * already, it is enforced here in the plain function too, not only in the zod schema below.
+ */
+const NO_NEWLINE_RE = /^[^\r\n]*$/;
+
+/** Whether an executable named `name` exists anywhere on PATH. Used only to report observed
+ * evidence (never to decide behaviour) when a capture fails for display reasons. */
+function isOnPath(name: string, env: NodeJS.ProcessEnv): boolean {
+  const dirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      const st = fs.statSync(path.join(dir, name));
+      if (st.isFile() && (st.mode & 0o111) !== 0) return true;
+    } catch {
+      // Not in this directory — keep looking.
+    }
+  }
+  return false;
+}
+
+/**
+ * P30: Xvfb was measured ABSENT on the machine this capability matrix was probed from, so whether
+ * a virtual display would resolve a DISPLAY_REQUIRED failure is unverified. This finding reports
+ * only what was actually detected in THIS run's environment — DISPLAY, WAYLAND_DISPLAY, and
+ * whether xvfb-run is on PATH — and deliberately never asserts that any of it would fix anything.
+ */
+function buildDisplayObservationFinding(env: NodeJS.ProcessEnv): Finding {
+  const hasDisplay = Boolean(env.DISPLAY);
+  const hasWayland = Boolean(env.WAYLAND_DISPLAY);
+  const hasXvfbRun = isOnPath("xvfb-run", env);
+  return {
+    severity: "warning",
+    source: "godot",
+    message:
+      `Display environment observed for this run: DISPLAY ${hasDisplay ? "set" : "unset"}, ` +
+      `WAYLAND_DISPLAY ${hasWayland ? "set" : "unset"}, xvfb-run ${hasXvfbRun ? "found" : "not found"} ` +
+      `on PATH. This states what was detected only — whether a virtual display would resolve this ` +
+      `failure has not been verified (capability matrix P30 measured Xvfb absent on the machine ` +
+      `this was probed from).`,
+    file: null,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+export interface CaptureOptions {
+  scene?: string;
+  out: string;
+  width?: number;
+  height?: number;
+  frame?: number;
+  binary?: string;
+  timeoutMs?: number;
+}
+
+/**
+ * Capture a screenshot of a scene through capture.gd, run windowed (never `--headless` — see
+ * CAPTURE_SCREENSHOT_DESCRIPTION for why there is no headless path for this).
+ *
+ * Every input is validated here, in the plain function, not only in the zod schema at
+ * registration time — this function is directly reachable from a caller that never goes through
+ * `registerVisualTools`' schema (this is exactly how it is exercised in tests/tools/visual.test.ts),
+ * so the schema alone is not a complete boundary.
+ */
+export async function captureScreenshot(
+  projectRoot: string,
+  opts: CaptureOptions
+): Promise<ScreenshotReport> {
+  const frame = opts.frame ?? 1;
+  if (frame < 1) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `frame must be >= 1 (got ${frame}). Measured (capability matrix P28): frame 0 always ` +
+        `captures solid black even when everything else about the run is correct, so it is ` +
+        `refused here rather than silently clamped — capture.gd clamps it too, as defence in depth.`
+    );
+  }
+
+  if (!NO_NEWLINE_RE.test(opts.out)) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `out must not contain a newline or carriage return: it is echoed into capture.gd's marker ` +
+        `stream via MCP_OUT, and a newline there can forge extra marker lines.`
+    );
+  }
+  if (opts.scene !== undefined && !NO_NEWLINE_RE.test(opts.scene)) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `scene must not contain a newline or carriage return: it is echoed into capture.gd's marker ` +
+        `stream via MCP_SCENE, and a newline there can forge extra marker lines.`
+    );
+  }
+  if ((opts.width === undefined) !== (opts.height === undefined)) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `width and height must be given together, or not at all (got width=${opts.width}, ` +
+        `height=${opts.height}).`
+    );
+  }
+
+  // Path jail first: `out` must resolve inside the project root before anything else is attempted.
+  const outAbs = resolveInProject(projectRoot, opts.out);
+
+  let resScene: string;
+  if (opts.scene !== undefined) {
+    resScene = opts.scene.startsWith("res://") ? opts.scene : `res://${opts.scene.replace(/^\/+/, "")}`;
+  } else {
+    // No explicit scene: fall back to project.godot's own default, per getProjectSettings /
+    // unquote (see src/tools/projects.ts's describeProject for the same lookup). Fail clearly,
+    // the same way a missing project.godot does, rather than capturing something arbitrary.
+    const settings = await getProjectSettings(projectRoot);
+    const mainScene = unquote(settings["application/run/main_scene"]);
+    if (!mainScene) {
+      throw new GodotMcpError(
+        "FILE_NOT_FOUND",
+        `No scene was given, and project.godot under ${projectRoot} has no ` +
+          `application/run/main_scene set. Pass \`scene\` explicitly.`
+      );
+    }
+    resScene = mainScene;
+  }
+
+  if (!(await existsInProject(projectRoot, resScene))) {
+    throw new GodotMcpError("FILE_NOT_FOUND", `No such scene: ${resScene}.`);
+  }
+
+  const { binary } = await requireGodot(projectRoot, opts.binary);
+
+  const extra: string[] = [];
+  if (opts.width !== undefined && opts.height !== undefined) {
+    extra.push("--resolution", `${opts.width}x${opts.height}`);
+  }
+  // Deliberately NOT godotArgs() (which always prepends --headless): this run must be windowed.
+  // If the caller's resolved binary or flags force headless anyway, that surfaces downstream as a
+  // null viewport texture and DISPLAY_REQUIRED (P29) — summariseScreenshot's own detection, not
+  // duplicated here.
+  const args = ["--path", projectRoot, ...extra, "--script", CAPTURE_SCRIPT];
+  const command = `${binary} ${args.join(" ")}`;
+
+  const result = await runProcess(binary, args, {
+    cwd: projectRoot,
+    timeoutMs: opts.timeoutMs ?? 60_000,
+    env: { ...process.env, MCP_FRAME: String(frame), MCP_SCENE: resScene, MCP_OUT: outAbs },
+  });
+
+  const report = summariseScreenshot(result, command, resScene, frame);
+
+  // Display-state reporting: append what was actually observed, never a promise that it would
+  // help — see buildDisplayObservationFinding's doc comment (P30). Additive only: summariseScreenshot
+  // already decided `ok`/`displayAvailable` on its own evidence, and this never changes either.
+  if (!report.displayAvailable) {
+    report.findings.push(buildDisplayObservationFinding(process.env));
+  }
+
+  return report;
+}
+
+/** Exported as a constant so its wording is directly testable rather than only reachable through
+ * a live MCP client. */
+export const CAPTURE_SCREENSHOT_DESCRIPTION =
+  "Capture a screenshot of a scene: runs it windowed (never `--headless` — there is no headless " +
+    "rendering path for this) through a small runtime helper, waits `frame` frames, then reads " +
+    "back the viewport texture and writes it to `out` as a PNG. `frame` must be >= 1: measured " +
+    "(capability matrix P28), frame 0 always captures solid black even when everything else about " +
+    "the run is correct, so 0 is refused rather than silently clamped. `out` is resolved through " +
+    "the project path jail and must be inside the project root; `scene` defaults to project.godot's " +
+    "application/run/main_scene when omitted, and the call fails clearly if neither is available " +
+    "rather than capturing something arbitrary. This tool takes no `dry_run`: the spec defines " +
+    "dry_run as returning a unified diff, which is meaningless for a PNG, and this tool produces an " +
+    "artifact rather than editing a project source file. When a capture fails for display reasons, " +
+    "the report states only what was actually observed in the environment — whether DISPLAY and " +
+    "WAYLAND_DISPLAY are set, and whether xvfb-run is on PATH — as evidence, not a remedy: whether " +
+    "a virtual display would resolve the failure has not been verified on the environment this was " +
+    "measured from.";
+
+export function registerVisualTools(server: McpServer): void {
+  server.registerTool(
+    "capture_screenshot",
+    {
+      description: CAPTURE_SCREENSHOT_DESCRIPTION,
+      inputSchema: {
+        out: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
+          'Output PNG path inside the project, e.g. "captures/shot.png" or "res://captures/shot.png". ' +
+            "Resolved through the project path jail; must land inside the project root."
+        ),
+        scene: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").optional().describe(
+          'Scene to capture, e.g. "res://scenes/Main.tscn". Defaults to application/run/main_scene ' +
+            "from project.godot; fails clearly if neither is available."
+        ),
+        frame: z.number().int().min(1, "frame must be >= 1: frame 0 always captures solid black (P28), so it is refused rather than silently clamped").optional().describe(
+          "Frame to capture, counted from scene load; default 1. Must be >= 1 — 0 is refused, not " +
+            "clamped, because it always captures solid black (measured, P28)."
+        ),
+        width: z.number().int().min(1).optional().describe(
+          "Viewport width override, passed via --resolution. Must be given together with `height`."
+        ),
+        height: z.number().int().min(1).optional().describe(
+          "Viewport height override, passed via --resolution. Must be given together with `width`."
+        ),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        timeout_ms: z.number().int().min(1000).max(3600000).optional().describe(
+          "Maximum milliseconds to wait for the capture to complete; default 60000. Reporting " +
+            "timeout as a failed run is guaranteed."
+        ),
+        binary: z.string().optional().describe("Godot binary path; overrides discovery."),
+      },
+    },
+    async ({ out, scene, frame, width, height, project, timeout_ms, binary }) => {
+      try {
+        const root = requireProjectRoot(project);
+        const report = await captureScreenshot(root, {
+          out,
+          scene,
+          frame,
+          width,
+          height,
+          timeoutMs: timeout_ms,
+          binary,
+        });
+        return ok(report);
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
 }

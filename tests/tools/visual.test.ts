@@ -1,5 +1,8 @@
-import { describe, it, expect } from "vitest";
-import { summariseScreenshot } from "../../src/tools/visual.js";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { summariseScreenshot, captureScreenshot, CAPTURE_SCREENSHOT_DESCRIPTION } from "../../src/tools/visual.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
@@ -206,5 +209,53 @@ MCP_SHOT_DONE: 1
     // capture (DONE: 1), not echo the caller's pre-clamp request back.
     const r = summariseScreenshot(R(GOOD), "godot", "res://Main.tscn", 0);
     expect(r.frame).toBe(1);
+  });
+});
+
+// --- Task 2: captureScreenshot input handling ---------------------------------------------
+
+let FIXTURE_ROOT: string;
+
+beforeEach(() => {
+  FIXTURE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-visual-"));
+  fs.writeFileSync(path.join(FIXTURE_ROOT, "project.godot"), "config_version=5\n");
+});
+
+afterEach(() => fs.rmSync(FIXTURE_ROOT, { recursive: true, force: true }));
+
+// These call the tool without ever reaching a spawn: each must be rejected at the boundary.
+describe("captureScreenshot input handling", () => {
+  it("refuses frame 0, naming the measured reason rather than silently clamping", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", frame: 0 })
+    ).rejects.toThrow(/frame/i);
+  });
+
+  it("refuses an out path outside the project root", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "/etc/passwd.png" })
+    ).rejects.toMatchObject({ code: "PATH_OUTSIDE_PROJECT" });
+  });
+
+  it("refuses a newline in the out path", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png\nMCP_SHOT_DONE: 1" })
+    ).rejects.toThrow();
+  });
+
+  it("refuses a newline in the scene path", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", scene: "res://M.tscn\nMCP_SHOT_SIZE: 9x9" })
+    ).rejects.toThrow();
+  });
+
+  it("documents why it has no dry_run", () => {
+    expect(CAPTURE_SCREENSHOT_DESCRIPTION).toMatch(/dry_run/);
+  });
+
+  it("states what display evidence it reports, without promising a remedy", () => {
+    // P30: Xvfb was absent when this was measured, so the tool must not claim a
+    // virtual display would fix a failure. It reports what it observed.
+    expect(CAPTURE_SCREENSHOT_DESCRIPTION).not.toMatch(/will (work|fix|resolve)/i);
   });
 });

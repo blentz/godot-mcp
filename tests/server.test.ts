@@ -56,6 +56,7 @@ const EXPECTED_TOOLS = [
   "export_mesh_library",
   "csharp_script_info",
   "validate_node_property",
+  "capture_screenshot",
 ];
 
 /**
