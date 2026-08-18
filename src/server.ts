@@ -2,11 +2,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { registerStatusTools } from "./tools/status.js";
 import { registerSceneReadTools } from "./tools/scene-read.js";
+import { registerSceneEditTools } from "./tools/scene-edit.js";
 
 export function createServer(): McpServer {
   const server = new McpServer({ name: "godot-mcp", version: "0.1.0" });
   registerStatusTools(server);
   registerSceneReadTools(server);
+  registerSceneEditTools(server);
   return server;
 }
 
