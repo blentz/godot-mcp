@@ -254,10 +254,24 @@ func _initialize() -> void:
 			names.append(String(d.get("name", "")))
 	for d in ClassDB.class_get_property_list(cls, false):
 		names.append(String(d.get("name", "")))
+	# Substring matching does NOT catch typos: measured, "position".contains("positon")
+	# is false and so is the reverse, so the most common real case would suggest nothing.
+	# String.similarity() (Sorensen-Dice) separates cleanly on measured pairs:
+	#   positon~position 0.769, postion~position 0.769, visable~visible 0.667,
+	#   speed~Speed 1.000 (case), modulate~modulate_self 0.737,
+	#   rotation~position 0.429, xyz~position 0.000
+	# 0.6 admits every typo above and rejects every unrelated name above.
 	var low := prop.to_lower()
+	var scored := []
 	for n in names:
-		if n != "" and (n.to_lower().contains(low) or low.contains(n.to_lower())):
-			printerr("MCP_CHECK_NEAR: ", n)
+		if n == "":
+			continue
+		var s: float = low.similarity(n.to_lower())
+		if s >= 0.6:
+			scored.append([s, n])
+	scored.sort_custom(func(a, b): return a[0] > b[0])
+	for i in range(min(5, scored.size())):
+		printerr("MCP_CHECK_NEAR: ", scored[i][1])
 	printerr("MCP_CHECK_FOUND: none||")
 	printerr("MCP_CHECK_DONE: 1")
 	quit()
@@ -279,7 +293,9 @@ it("reports a property inherited from the class", () => {
   expect(r).toMatchObject({ ok: true, exists: true, source: "class", propertyType: "Vector2" });
 });
 
-it("reports a property that does not exist, with near-name suggestions", () => {
+it("suggests the near name for a transposition typo", () => {
+  // Measured: similarity("positon","position") = 0.769, above the helper's 0.6 floor.
+  // Substring matching, which this plan originally specified, scores this pair false.
   const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: positon\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_NEAR: position\nMCP_CHECK_FOUND: none||\nMCP_CHECK_DONE: 1\n`;
   const r = summarisePropertyCheck(R(text), "godot", ".", "positon");
   expect(r.exists).toBe(false);
