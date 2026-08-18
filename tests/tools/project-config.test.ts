@@ -202,6 +202,94 @@ describe("setInputAction", () => {
     expect(text).toContain(`move_up=${EXACT}\n`);
   });
 
+  // Godot 4.7.1's own ConfigFile writer, probed directly (`ConfigFile.set_value("input", "move_up",
+  // {"deadzone": 0.5, "events": [{"class": "InputEventKey", "physical_keycode": 87,
+  // "resource_local_to_scene": false}, {"class": "InputEventKey", "physical_keycode": 265,
+  // "resource_local_to_scene": false}]}).save(...)`) produced this literal output for a two-event
+  // action — no real project.godot with more than one event per action was available, so this is
+  // the only source of truth for the multi-event shape:
+  //
+  //   move_up={
+  //   "deadzone": 0.5,
+  //   "events": [{
+  //   "class": "InputEventKey",
+  //   "physical_keycode": 87,
+  //   "resource_local_to_scene": false
+  //   }, {
+  //   "class": "InputEventKey",
+  //   "physical_keycode": 265,
+  //   "resource_local_to_scene": false
+  //   }]
+  //   }
+  //
+  // The closing "}" of one event is immediately followed by ", {" opening the next event ON THE
+  // SAME LINE — not a new line, and not indented. This is pinned below character for character.
+  //
+  // A three-or-more-event case was never probed. If Godot's writer does anything other than
+  // repeating the same "}, {" separator between each pair of events, that is unverified — do not
+  // assume this two-event shape generalizes past two without probing it for real.
+  const TWO_EVENT_EXACT = `{
+"deadzone": 0.5,
+"events": [{
+"class": "InputEventKey",
+"physical_keycode": 87,
+"resource_local_to_scene": false
+}, {
+"class": "InputEventKey",
+"physical_keycode": 265,
+"resource_local_to_scene": false
+}]
+}`;
+
+  it("emits the exact multi-event layout probed from the real Godot 4.7.1 binary, character for character", async () => {
+    await setInputAction(
+      root,
+      "move_up",
+      {
+        events: [
+          { class: "InputEventKey", physical_keycode: 87 },
+          { class: "InputEventKey", physical_keycode: 265 },
+        ],
+      },
+      false
+    );
+    const text = fs.readFileSync(path.join(root, "project.godot"), "utf8");
+    expect(text).toContain(`move_up=${TWO_EVENT_EXACT}\n`);
+  });
+
+  it("a two-event action round-trips byte-identically through parse/serialize", async () => {
+    await setInputAction(
+      root,
+      "move_up",
+      {
+        events: [
+          { class: "InputEventKey", physical_keycode: 87 },
+          { class: "InputEventKey", physical_keycode: 265 },
+        ],
+      },
+      false
+    );
+    const text = fs.readFileSync(path.join(root, "project.godot"), "utf8");
+    expect(serializeSceneFile(parseSceneFile(text))).toBe(text);
+  });
+
+  it("list_input_actions reads back a two-event action exactly", async () => {
+    await setInputAction(
+      root,
+      "move_up",
+      {
+        events: [
+          { class: "InputEventKey", physical_keycode: 87 },
+          { class: "InputEventKey", physical_keycode: 265 },
+        ],
+      },
+      false
+    );
+    const actions = await listInputActions(root);
+    const moveUp = actions.find((a) => a.name === "move_up");
+    expect(moveUp?.raw).toBe(TWO_EVENT_EXACT);
+  });
+
   it("creates a new action in a project that already has an [input] section", async () => {
     await setInputAction(root, "jump", { events: [{ class: "InputEventKey", physical_keycode: 32 }] }, false);
     const actions = await listInputActions(root);
