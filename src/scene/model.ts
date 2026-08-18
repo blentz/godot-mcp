@@ -306,8 +306,10 @@ export function getAttr(block: SceneBlock, name: string): string | null {
  * here in this module, so the lossy tokenisation path is unreachable for them.
  */
 export function setAttrToken(block: SceneBlock, name: string, token: string): void {
-  block.attrs[name] = token;
-  if (block.raw === null) return;
+  if (block.raw === null) {
+    block.attrs[name] = token;
+    return;
+  }
 
   const heading = HEADING.exec(block.raw);
   const attrText = heading?.[2] ?? "";
@@ -330,6 +332,7 @@ export function setAttrToken(block: SceneBlock, name: string, token: string): vo
   block.raw = span
     ? block.raw.slice(0, base + span.valueStart) + token + block.raw.slice(base + span.valueEnd)
     : block.raw.slice(0, closeIndex) + ` ${name}=${token}` + block.raw.slice(closeIndex);
+  block.attrs[name] = token;
 }
 
 /** Set one heading attribute to a quoted string value. See `setAttrToken`. */

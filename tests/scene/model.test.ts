@@ -5,6 +5,7 @@ import {
   parseSceneFile, serializeSceneFile, getAttr, setAttr, getEntry, setEntry, removeEntry, quote, unquote,
   type SceneBlock,
 } from "../../src/scene/model.js";
+import { GodotMcpError } from "../../src/core/errors.js";
 
 const FIXTURES = path.join(import.meta.dirname, "../fixtures/scenes");
 
@@ -132,6 +133,16 @@ describe("mutation helpers", () => {
     removeEntry(panel, "layout_mode");
     expect(getEntry(panel, "layout_mode")).toBeUndefined();
   });
+
+  it("leaves attrs and raw untouched when the heading fails to tokenise (residual 1)", () => {
+    const text = '[node name="A" broken]\n';
+    const [block] = parseSceneFile(text);
+    const originalRaw = block.raw;
+    expect(() => setAttr(block, "name", "B")).toThrow(GodotMcpError);
+    expect(getAttr(block, "name")).toBe("A");
+    expect(block.raw).toBe(originalRaw);
+  });
+
 });
 
 describe("quote helpers", () => {
