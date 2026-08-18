@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { summariseReplay, replayInput } from "../../src/tools/replay.js";
+import { summariseReplay, replayInput, type DumpSpec } from "../../src/tools/replay.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
@@ -302,5 +302,63 @@ describe("replayInput input handling", () => {
       dump: [{ node: ".\nx", properties: ["y"] }] })).rejects.toThrow();
     await expect(replayInput(ROOT, { schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
       dump: [{ node: ".", properties: ["y\nz"] }] })).rejects.toThrow();
+  });
+
+  // -----------------------------------------------------------------------------------------
+  // Review round 1 fixes
+  // -----------------------------------------------------------------------------------------
+
+  it("Major: rejects frames === the last scheduled frame — replay.gd dumps state in the same _process iteration the input is delivered in, so its effect could never be observed", async () => {
+    // Measured: {frames:3, schedule:[{frame:3}]} -> delivered:true, input_events:0, ok:true, zero
+    // findings — the caller is told the input was delivered while the dump shows nothing happened.
+    // {frames:4, schedule:[{frame:3}]} -> input_events:1 (this is what the default, max+1, already
+    // gives), so only an explicit equal-or-lower `frames` slips past the old `>` guard.
+    await expect(replayInput(ROOT, { frames: 3, schedule: [{ frame: 3, action: "ui_accept", pressed: true }] }))
+      .rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("Minor 2: rejects a non-array dump with PARSE_FAILED, not a raw TypeError", async () => {
+    await expect(
+      replayInput(ROOT, {
+        schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+        dump: "nope" as unknown as DumpSpec[],
+      })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("Minor 2: rejects a dump entry missing `properties` with PARSE_FAILED, not a raw TypeError", async () => {
+    await expect(
+      replayInput(ROOT, {
+        schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+        dump: [{ node: "." } as unknown as DumpSpec],
+      })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("Minor 3: rejects a dump entry missing `node` rather than silently retargeting the scene root", async () => {
+    await expect(
+      replayInput(ROOT, {
+        schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+        dump: [{ properties: ["x"] } as unknown as DumpSpec],
+      })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("Info 4: the newline/CR-rejection message escapes the offending value rather than printing the CR-stripped string", async () => {
+    // A raw `"a\rb"` interpolated straight into a template string renders (on a terminal, or via
+    // toEqual on the raw JS string) with the \r consumed — the message would name a value ("ab")
+    // the caller never sent. JSON.stringify()-ing the value before interpolation keeps the \r
+    // visible as the two-character escape.
+    await expect(replayInput(ROOT, { schedule: [{ frame: 1, action: "a\rb", pressed: true }] }))
+      .rejects.toThrow(/a\\rb/);
+  });
+
+  it("Info 5: rejects an empty dump[].properties array as a caller mistake, not a silent no-op", async () => {
+    await expect(
+      replayInput(ROOT, {
+        schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+        dump: [{ node: ".", properties: [] }],
+      })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
   });
 });

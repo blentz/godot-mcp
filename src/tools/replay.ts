@@ -641,10 +641,14 @@ export async function replayInput(projectRoot: string, opts: ReplayOptions): Pro
       );
     }
     if (!NO_NEWLINE_RE.test(entry.action)) {
+      // Review round 1, Info 4: interpolating the raw string here means a `\r` is consumed when the
+      // message is rendered (a terminal, a log line) — `"a\rb"` prints as `"ab"`, naming a value the
+      // caller never sent. JSON.stringify() keeps `\r`/`\n` visible as their two-character escapes.
       throw new GodotMcpError(
         "PARSE_FAILED",
-        `schedule action "${entry.action}" must not contain a newline or carriage return: it is ` +
-          `echoed into replay.gd's marker stream, and a newline there can forge extra marker lines.`
+        `schedule action ${JSON.stringify(entry.action)} must not contain a newline or carriage ` +
+          `return: it is echoed into replay.gd's marker stream, and a newline there can forge extra ` +
+          `marker lines.`
       );
     }
   }
@@ -657,30 +661,85 @@ export async function replayInput(projectRoot: string, opts: ReplayOptions): Pro
       `frames must be a positive integer >= 1 (got ${frames}).`
     );
   }
-  if (maxScheduledFrame > frames) {
+  // Review round 1, Major: `frames === maxScheduledFrame` used to slip past a bare `>` check, and
+  // is just as broken as a scheduled frame beyond `frames` — replay.gd's `_process` emits the
+  // frame's events and then, in that SAME iteration, calls `_dump_state()` before the engine has
+  // actually delivered the synthesized InputEvent. Measured on the fixture project: `{frames:3,
+  // schedule:[{frame:3}]}` reports `delivered:true` for the event AND `input_events:0` in the dump
+  // — a silent wrong answer, not a caller mistake that gets named. `{frames:4, schedule:[{frame:3}]}`
+  // (which is exactly what the default, max+1, already produces) reports `input_events:1`. So the
+  // guard must reject `frames <= maxScheduledFrame`, not merely `frames < maxScheduledFrame`.
+  if (maxScheduledFrame >= frames) {
     throw new GodotMcpError(
       "PARSE_FAILED",
-      `schedule entry at frame ${maxScheduledFrame} would never fire: the run is only ${frames} ` +
-        `frames long. Raise \`frames\` to at least ${maxScheduledFrame}, or lower the schedule entry.`
+      `schedule entry at frame ${maxScheduledFrame} would never have an observable effect: the run ` +
+        `is only ${frames} frames long, and replay.gd dumps state in the SAME _process iteration ` +
+        `that emits an action's events — an input delivered on the final frame is applied to the ` +
+        `engine but the dump runs before its effect can appear (measured: frames equal to the last ` +
+        `scheduled frame reports the event delivered while the corresponding state shows nothing ` +
+        `happened). Raise \`frames\` to at least ${maxScheduledFrame + 1}, or lower the schedule entry.`
     );
   }
 
+  // Review round 1, Minor 2: `opts.schedule` gets an `Array.isArray` guard above; `opts.dump` — its
+  // sibling, and the other value in this same function that is iterated with `for` — did not, so a
+  // malformed `dump` (a string, or an entry missing `properties`) fell straight through to a raw
+  // `TypeError` from `replay.gd`'s own iteration logic rather than a `GodotMcpError`. Guarded the
+  // same way, at the same point, for the same reason.
+  if (opts.dump !== undefined && !Array.isArray(opts.dump)) {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `dump must be an array of {node, properties} entries when given (got ${typeof opts.dump}).`
+    );
+  }
   const dump = opts.dump ?? [];
   for (const spec of dump) {
+    // Review round 1, Minor 3: a `dump` entry with no `node` is not a shape defect zod alone can be
+    // relied on to catch at this layer — `NO_NEWLINE_RE.test(undefined)` coerces to the string
+    // "undefined" and passes, and replay.gd's own `spec.get("node", ".")` silently substitutes the
+    // scene root. Measured: `dump: [{ properties: ["input_events"] }]` returned state for `.` with
+    // `ok:true` — state for a node the caller never named. Rejected here instead.
+    if (typeof spec.node !== "string") {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `Each dump entry must have a \`node\` (string) naming the node to read from; got ` +
+          `${JSON.stringify(spec.node)}. Without it, replay.gd silently substitutes the scene root.`
+      );
+    }
     if (!NO_NEWLINE_RE.test(spec.node)) {
       throw new GodotMcpError(
         "PARSE_FAILED",
-        `dump node "${spec.node}" must not contain a newline or carriage return: it is echoed into ` +
-          `replay.gd's marker stream, and a newline there can forge extra marker lines.`
+        `dump node ${JSON.stringify(spec.node)} must not contain a newline or carriage return: it ` +
+          `is echoed into replay.gd's marker stream, and a newline there can forge extra marker lines.`
+      );
+    }
+    // Review round 1, Minor 2 (continued): `properties` itself needs the same array guard `dump`
+    // just got — an entry missing it (or carrying a non-array) used to reach `for (const property of
+    // spec.properties)` and throw `TypeError: spec.properties is not iterable`.
+    if (!Array.isArray(spec.properties)) {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `dump entry for node ${JSON.stringify(spec.node)} must have a \`properties\` array (got ` +
+          `${typeof spec.properties}).`
+      );
+    }
+    // Review round 1, Info 5: an empty `properties` array used to run as a silent no-op, which sits
+    // oddly beside this same function's own reasoning for rejecting an empty `schedule` — a caller
+    // mistake worth naming, not a no-op run. Made consistent.
+    if (spec.properties.length === 0) {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `dump entry for node ${JSON.stringify(spec.node)} has an empty \`properties\` array. An ` +
+          `empty properties list is a caller mistake, not a no-op dump — omit the entry instead.`
       );
     }
     for (const property of spec.properties) {
       if (!NO_NEWLINE_RE.test(property)) {
         throw new GodotMcpError(
           "PARSE_FAILED",
-          `dump property "${property}" on node "${spec.node}" must not contain a newline or ` +
-            `carriage return: it is echoed into replay.gd's marker stream, and a newline there can ` +
-            `forge extra marker lines.`
+          `dump property ${JSON.stringify(property)} on node ${JSON.stringify(spec.node)} must not ` +
+            `contain a newline or carriage return: it is echoed into replay.gd's marker stream, and ` +
+            `a newline there can forge extra marker lines.`
         );
       }
     }
