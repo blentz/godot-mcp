@@ -93,20 +93,42 @@ describe("runProcess", () => {
   // `exit`, before the STDIO_GRACE_MS window that exists specifically to let a fast writer race
   // the event loop. That killed grandchild output arriving inside the window it was meant to
   // catch. Measured pre-fix: this exact shape resolved with empty stdout, three runs running.
+  //
+  // Fix round 1: the original survivor check here was `pgrep -c -f "sleep 0.1"`. That is still a
+  // pattern match, and it still self-matched — on at least one machine it counted 2, not 0.
+  // `pgrep -f` matches against a process's full command line, and nothing stops that pattern
+  // from also appearing in the checking command's own invocation (verbatim in the -c script text,
+  // or via argv reconstruction quirks that differ across shells/platforms); there is no portable
+  // way to search by pattern here that cannot, in principle, match itself. So this is no longer a
+  // pattern search at all: the spawned script reports its own pid via `$$` (bash's pid for a
+  // non-tail-callable multi-statement -c script, which is also the process group id, since
+  // runProcess spawns detached with the child as group leader). `process.kill(-pgid, 0)` then asks
+  // the kernel directly whether that exact process group still exists — no grepping, so nothing
+  // for it to self-match — and throws ESRCH once every member has exited. This does not need
+  // runProcess to expose a pid: the pid rides through stdout, which runProcess already returns.
   it("captures grandchild output written inside the grace window, then reaps the group", async () => {
     const marker = `LATE_${Date.now()}`;
-    const r = await runProcess("bash", ["-c", `(sleep 0.1; echo ${marker}) & exit 0`], { timeoutMs: 5000 });
+    const r = await runProcess(
+      "bash",
+      ["-c", `echo GROUP_PID:$$; (sleep 0.1; echo ${marker}) & exit 0`],
+      { timeoutMs: 5000 }
+    );
     expect(r.stdout).toContain(marker); // regression guard: this passed before the fix wave
     expect(r.timedOut).toBe(false);
+
+    const pidMatch = r.stdout.match(/GROUP_PID:(\d+)/);
+    expect(pidMatch).not.toBeNull();
+    const pgid = Number(pidMatch![1]);
+
     await new Promise((res) => setTimeout(res, 300));
     // and nothing survives afterwards — the leak fix must still hold.
-    // `pgrep -c -f pattern` rather than `pgrep -f pattern | wc -l`: piping forces bash to fork
-    // (it can't exec-replace itself with two pipeline stages to manage), so the surviving bash -c
-    // process's own argv — which literally contains the quoted "sleep 0.1" pattern text — becomes
-    // a spurious self-match. `-c` alone lets bash exec-replace itself into pgrep, which excludes
-    // its own pid, so only genuine survivors are counted. Verified independently of this fix.
-    const survivors = await runProcess("bash", ["-c", `pgrep -c -f "sleep 0.1"`], { timeoutMs: 5000 });
-    expect(Number(survivors.stdout.trim())).toBe(0);
+    let groupAlive = true;
+    try {
+      process.kill(-pgid, 0);
+    } catch (e) {
+      groupAlive = !(e instanceof Error && "code" in e && (e as NodeJS.ErrnoException).code === "ESRCH");
+    }
+    expect(groupAlive).toBe(false);
   });
 
   it("does not wait the grace window when nothing more is coming", async () => {
