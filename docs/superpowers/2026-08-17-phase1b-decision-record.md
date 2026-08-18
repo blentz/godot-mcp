@@ -169,3 +169,14 @@ Standing items for the next phase, none of them hidden:
   positional pairing. Now a genuinely second-order concern, since reparent reaches every fixture and
   asserts its semantic outcome.
 - Phase 0+1 RESIDUAL 1 and 2 are both resolved and can come off the list.
+
+---
+
+## Status: all standing items resolved (2026-08-18)
+
+The four standing items above were closed by Phase 1c. Specifically: `entriesOf` now declares `EntryItem[]`
+and its aliasing contract is stated in both directions and pinned by tests; the `setEntry` blemish is gone,
+with insertion policy chosen explicitly by the caller and the mutate gate's `expectedGaps` exemption deleted
+outright; and reparent's parser-based check is reclassified as a deliberate decision rather than a debt.
+
+Nothing in this record is outstanding.

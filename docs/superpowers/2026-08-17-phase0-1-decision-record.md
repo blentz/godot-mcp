@@ -631,3 +631,16 @@ full rather than downgraded — but it is unreachable through any file Godot wri
 — Cost if wrong: an agent editing a hand-mangled scene loses its own edit silently. Phase-2 fix is a guard
 in `parseAttrs` (reject or normalise duplicates), not more splicing logic.
 Both residuals surface to the user at finish, per process.
+
+---
+
+## Status: all deferred minors resolved (2026-08-18)
+
+Every `minor (deferred)` above was closed by Phase 1c
+(`docs/superpowers/plans/2026-08-18-phase1c-debt-paydown.md`), except four reclassified as deliberate
+decisions rather than debts: the case-sensitive path-jail comparison (fails closed), reparent's
+parser-based fidelity check (second-order — reparent now reaches every fixture and asserts its outcome),
+absolute `NodePath("/root/…")` rewriting (unknowable from a static .tscn — an explicit prior ruling), and
+test-count prose in plan documents that are now historical artifacts.
+
+Nothing in this record is outstanding.
