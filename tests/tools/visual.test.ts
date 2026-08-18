@@ -2,7 +2,14 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { summariseScreenshot, captureScreenshot, CAPTURE_SCREENSHOT_DESCRIPTION } from "../../src/tools/visual.js";
+import {
+  summariseScreenshot,
+  captureScreenshot,
+  CAPTURE_SCREENSHOT_DESCRIPTION,
+  isOnPath,
+  buildDisplayObservationFinding,
+  toReportedOutPath,
+} from "../../src/tools/visual.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
@@ -257,5 +264,160 @@ describe("captureScreenshot input handling", () => {
     // P30: Xvfb was absent when this was measured, so the tool must not claim a
     // virtual display would fix a failure. It reports what it observed.
     expect(CAPTURE_SCREENSHOT_DESCRIPTION).not.toMatch(/will (work|fix|resolve)/i);
+  });
+
+  // Review round 1, Finding 3 (folded from §3): the assertion above is weaker than the property
+  // it guards — it would still pass on a rephrased remedy like "run this under xvfb-run to fix
+  // it". Pin the actual property P30 requires: nothing near "xvfb" reads as a directive or
+  // promise, regardless of which verb is used.
+  it("does not suggest xvfb-run — or anything else — as a remedy, in any phrasing", () => {
+    const remedyShapes = [
+      /xvfb[^.]{0,40}\b(fix|resolve|solve|would work|will work|should work)\b/i,
+      /\b(try|use|run)\b[^.]{0,20}xvfb[^.]{0,40}\b(to|and)\b[^.]{0,20}\b(fix|resolve|solve|work)\b/i,
+    ];
+    for (const re of remedyShapes) {
+      expect(CAPTURE_SCREENSHOT_DESCRIPTION).not.toMatch(re);
+    }
+  });
+});
+
+// --- Review round 1 fixes ------------------------------------------------------------------
+
+describe("captureScreenshot — review round 1 fixes", () => {
+  // Fix 1: NaN, Infinity, and non-integers all pass a bare `frame < 1` check and were silently
+  // clamped/truncated downstream — directly contradicting the error message's own promise
+  // ("refused ... rather than silently clamped"). Verified live before the fix: NaN and Infinity
+  // both returned ok:true, frame:1; 2.9 captured (and reported) at frame 2.
+  it("Fix 1: refuses NaN, not silently clamping it to frame 1", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", frame: NaN })
+    ).rejects.toThrow(/frame/i);
+  });
+
+  it("Fix 1: refuses Infinity, not silently clamping it to frame 1", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", frame: Infinity })
+    ).rejects.toThrow(/frame/i);
+  });
+
+  it("Fix 1: refuses a non-integer frame (2.9), not silently truncating it", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", frame: 2.9 })
+    ).rejects.toThrow(/frame/i);
+  });
+
+  // Fix 3: the no-main_scene failure is a brief-mandated behaviour (line 12) that none of the six
+  // brief tests reach — each of those throws earlier, on frame/jail/newline. FIXTURE_ROOT's
+  // project.godot ("config_version=5\n") genuinely has no application/run/main_scene.
+  it("Fix 3: fails clearly, before spawning, when no scene is given and project.godot has no main_scene", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png" })
+    ).rejects.toMatchObject({ code: "FILE_NOT_FOUND" });
+  });
+
+  // Fix 3: the width/height pairing decision (judged correct in review) was previously unpinned —
+  // nothing would object if a later change replaced the throw with a silent fallback.
+  it("Fix 3: refuses width without height, before spawning Godot", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", width: 640 })
+    ).rejects.toThrow(/width and height must be given together/i);
+  });
+
+  it("Fix 3: refuses height without width, before spawning Godot", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", height: 480 })
+    ).rejects.toThrow(/width and height must be given together/i);
+  });
+
+  // Fix 6: the pairing error should name the third valid option (omit both), matching the
+  // "Pass `class_name` explicitly." / "Pass `scene` explicitly." house style used elsewhere.
+  it("Fix 6: the width/height pairing error names the valid alternative (omit both)", async () => {
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "shot.png", width: 640 })
+    ).rejects.toThrow(/omit both/i);
+  });
+
+  // Fix 5: a missing parent directory for `out` previously cost a full windowed Godot launch
+  // (~600ms) before failing on save_png. Refusing pre-spawn is cheap and consistent with every
+  // other input check in this function running before requireGodot.
+  it("Fix 5: refuses out whose parent directory does not exist, before spawning Godot", async () => {
+    // Asserts on the message content, not just the code — FILE_NOT_FOUND is also what the
+    // no-main_scene fallback above throws, from the same fixture (no main_scene is set), so a
+    // bare code match would pass by coincidence without ever exercising this check.
+    await expect(
+      captureScreenshot(FIXTURE_ROOT, { out: "nodir/shot.png" })
+    ).rejects.toMatchObject({ code: "FILE_NOT_FOUND", message: expect.stringMatching(/parent directory/i) });
+  });
+});
+
+// Fix 3: buildDisplayObservationFinding/isOnPath had zero coverage — the only guard on the
+// display-promise property was the (weak) description regex above. These are pure, spawn-free,
+// and exported specifically so they can be pinned directly.
+describe("isOnPath / buildDisplayObservationFinding — review round 1, Fix 3", () => {
+  it("isOnPath finds a real executable already on PATH", () => {
+    // `sh` is used by child_process's own shell fallback, so it is a safe assumption to depend on
+    // in any environment this suite runs in.
+    expect(isOnPath("sh", process.env)).toBe(true);
+  });
+
+  it("isOnPath returns false for a name that is not on PATH", () => {
+    expect(isOnPath("definitely-not-a-real-binary-xyz123", process.env)).toBe(false);
+  });
+
+  it("isOnPath returns true only when a matching, executable file is actually present", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-xvfb-"));
+    try {
+      fs.writeFileSync(path.join(dir, "xvfb-run"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      expect(isOnPath("xvfb-run", { PATH: dir })).toBe(true);
+      expect(isOnPath("xvfb-run", { PATH: "/nonexistent-dir-xyz" })).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("buildDisplayObservationFinding reports DISPLAY/WAYLAND_DISPLAY presence accurately, as a warning, never a promised remedy", () => {
+    const unset = buildDisplayObservationFinding({ PATH: "/nonexistent-dir-xyz" });
+    expect(unset.severity).toBe("warning");
+    expect(unset.code).toBeNull();
+    expect(unset.message).toMatch(/DISPLAY unset/);
+    expect(unset.message).toMatch(/WAYLAND_DISPLAY unset/);
+    expect(unset.message).toMatch(/xvfb-run not found/);
+    expect(unset.message).toMatch(/not been verified/i);
+
+    const set = buildDisplayObservationFinding({
+      PATH: "/nonexistent-dir-xyz",
+      DISPLAY: ":0",
+      WAYLAND_DISPLAY: "wayland-0",
+    });
+    expect(set.message).toMatch(/DISPLAY set/);
+    expect(set.message).toMatch(/WAYLAND_DISPLAY set/);
+  });
+
+  it("buildDisplayObservationFinding reports xvfb-run as found when it is genuinely on PATH", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-xvfb2-"));
+    try {
+      fs.writeFileSync(path.join(dir, "xvfb-run"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const found = buildDisplayObservationFinding({ PATH: dir });
+      expect(found.message).toMatch(/xvfb-run found/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Fix 4: outPath previously leaked the absolute host filesystem path (from MCP_OUT) rather than a
+// project-relative one — every other path-shaped field this tool reports is project-relative or
+// abstract. toReportedOutPath is the pure conversion captureScreenshot applies to the report
+// before returning it; pinned directly since exercising it through captureScreenshot itself needs
+// a live, windowed capture (verified live by review; see tests/integration in Task 3).
+describe("toReportedOutPath — review round 1, Fix 4", () => {
+  it("converts an absolute out path back to a project-relative res:// path", () => {
+    expect(toReportedOutPath(FIXTURE_ROOT, path.join(FIXTURE_ROOT, "shot.png"))).toBe("res://shot.png");
+  });
+
+  it("converts a nested absolute out path the same way", () => {
+    expect(toReportedOutPath(FIXTURE_ROOT, path.join(FIXTURE_ROOT, "captures", "shot.png"))).toBe(
+      "res://captures/shot.png"
+    );
   });
 });

@@ -7,7 +7,7 @@ import { runProcess, type RunResult } from "../cli/process.js";
 import { parseBothStreams, parseGodotOutput, type Finding } from "../cli/parse.js";
 import { collectMarkers } from "../cli/markers.js";
 import { requireGodot } from "../cli/godot.js";
-import { resolveInProject } from "../core/paths.js";
+import { resolveInProject, toResPath } from "../core/paths.js";
 import { GodotMcpError } from "../core/errors.js";
 import { getProjectSettings } from "./project-config.js";
 import { unquote } from "../scene/model.js";
@@ -462,8 +462,9 @@ const CAPTURE_SCRIPT = path.resolve(
 const NO_NEWLINE_RE = /^[^\r\n]*$/;
 
 /** Whether an executable named `name` exists anywhere on PATH. Used only to report observed
- * evidence (never to decide behaviour) when a capture fails for display reasons. */
-function isOnPath(name: string, env: NodeJS.ProcessEnv): boolean {
+ * evidence (never to decide behaviour) when a capture fails for display reasons. Exported (review
+ * round 1, Fix 3) so it is directly, spawn-freely testable — see tests/tools/visual.test.ts. */
+export function isOnPath(name: string, env: NodeJS.ProcessEnv): boolean {
   const dirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     try {
@@ -481,8 +482,9 @@ function isOnPath(name: string, env: NodeJS.ProcessEnv): boolean {
  * a virtual display would resolve a DISPLAY_REQUIRED failure is unverified. This finding reports
  * only what was actually detected in THIS run's environment — DISPLAY, WAYLAND_DISPLAY, and
  * whether xvfb-run is on PATH — and deliberately never asserts that any of it would fix anything.
+ * Exported (review round 1, Fix 3) so it is directly, spawn-freely testable.
  */
-function buildDisplayObservationFinding(env: NodeJS.ProcessEnv): Finding {
+export function buildDisplayObservationFinding(env: NodeJS.ProcessEnv): Finding {
   const hasDisplay = Boolean(env.DISPLAY);
   const hasWayland = Boolean(env.WAYLAND_DISPLAY);
   const hasXvfbRun = isOnPath("xvfb-run", env);
@@ -500,6 +502,20 @@ function buildDisplayObservationFinding(env: NodeJS.ProcessEnv): Finding {
     column: null,
     code: null,
   };
+}
+
+/**
+ * Review round 1, Fix 4: `report.outPath` (from `summariseScreenshot`'s parsing of MCP_SHOT_WROTE)
+ * is the absolute filesystem path capture.gd actually wrote — exactly what `resolveInProject`
+ * produced for `MCP_OUT`. Every other path-shaped field this tool reports (`scenePath`, the `out`
+ * schema field itself) is project-relative or `res://`-abstract, so leaking the absolute host path
+ * here is both inconsistent and mildly information-disclosing over MCP. `toResPath` already exists
+ * in core/paths.ts for exactly this conversion. Kept as its own function (review round 1, Fix 4)
+ * so it is testable in isolation — captureScreenshot's own use of it needs a live, windowed
+ * capture to exercise end-to-end, which the reviewer verified live.
+ */
+export function toReportedOutPath(projectRoot: string, absOutPath: string): string {
+  return toResPath(projectRoot, absOutPath);
 }
 
 export interface CaptureOptions {
@@ -526,12 +542,21 @@ export async function captureScreenshot(
   opts: CaptureOptions
 ): Promise<ScreenshotReport> {
   const frame = opts.frame ?? 1;
-  if (frame < 1) {
+  // Review round 1, Fix 1: a bare `frame < 1` lets NaN, Infinity, and non-integers all through —
+  // `NaN < 1` and `Infinity < 1` are both false, and neither is an integer. Verified live before
+  // this fix: NaN and Infinity both returned ok:true, frame:1 (silently clamped downstream by
+  // capture.gd's own int()/P28 clamp), and 2.9 was silently captured at frame 2 — directly
+  // contradicting this function's own claim, below, that the value is "refused ... rather than
+  // silently clamped".
+  if (!Number.isInteger(frame) || frame < 1) {
     throw new GodotMcpError(
       "PARSE_FAILED",
-      `frame must be >= 1 (got ${frame}). Measured (capability matrix P28): frame 0 always ` +
-        `captures solid black even when everything else about the run is correct, so it is ` +
-        `refused here rather than silently clamped — capture.gd clamps it too, as defence in depth.`
+      `frame must be a positive integer >= 1 (got ${frame}). Measured (capability matrix P28): ` +
+        `frame 0 always captures solid black even when everything else about the run is correct, ` +
+        `so it is refused here rather than silently clamped — capture.gd clamps it too, as defence ` +
+        `in depth. Non-integer and non-finite values (NaN, Infinity, 2.9, …) are refused for the ` +
+        `same reason: each would otherwise pass a bare "< 1" check and be silently truncated or ` +
+        `clamped downstream instead of refused.`
     );
   }
 
@@ -553,12 +578,26 @@ export async function captureScreenshot(
     throw new GodotMcpError(
       "PARSE_FAILED",
       `width and height must be given together, or not at all (got width=${opts.width}, ` +
-        `height=${opts.height}).`
+        `height=${opts.height}). Omit both to use the project's configured viewport size.`
     );
   }
 
   // Path jail first: `out` must resolve inside the project root before anything else is attempted.
   const outAbs = resolveInProject(projectRoot, opts.out);
+
+  // Review round 1, Fix 5: checked here, before requireGodot/scene resolution, rather than left
+  // for capture.gd's own save_png to discover. Verified live before this fix: a missing parent
+  // directory cost a full ~600ms windowed Godot launch (render succeeded, then save_png failed
+  // with error 7) before reporting the same failure this check now reports immediately. The
+  // reporting was already honest either way — this only saves the spawn.
+  const outDir = path.dirname(outAbs);
+  if (!fs.existsSync(outDir)) {
+    throw new GodotMcpError(
+      "FILE_NOT_FOUND",
+      `Cannot write to ${outAbs}: its parent directory ${outDir} does not exist. Create it first, ` +
+        `or choose an existing directory for \`out\`.`
+    );
+  }
 
   let resScene: string;
   if (opts.scene !== undefined) {
@@ -603,6 +642,14 @@ export async function captureScreenshot(
   });
 
   const report = summariseScreenshot(result, command, resScene, frame);
+
+  // Review round 1, Fix 4: report a project-relative path, matching every other path-shaped field
+  // this tool reports — see toReportedOutPath's doc comment. `report.outPath` at this point is
+  // exactly what was passed as MCP_OUT (an absolute path from resolveInProject), so this always
+  // succeeds by construction.
+  if (report.outPath !== null) {
+    report.outPath = toReportedOutPath(projectRoot, report.outPath);
+  }
 
   // Display-state reporting: append what was actually observed, never a promise that it would
   // help — see buildDisplayObservationFinding's doc comment (P30). Additive only: summariseScreenshot
