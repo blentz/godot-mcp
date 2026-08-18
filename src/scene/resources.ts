@@ -1,4 +1,4 @@
-import { getAttr, quote, setAttrToken, type SceneBlock } from "./model.js";
+import { getAttr, quote, setAttrToken, makeBlock, appendBlankLine, type SceneBlock } from "./model.js";
 
 function baseSlug(resPath: string): string {
   const file = resPath.split("/").pop() ?? resPath;
@@ -30,7 +30,8 @@ export function ensureExtResource(
   if (args.uid) attrs.uid = quote(args.uid);
   attrs.id = quote(id);
 
-  const block: SceneBlock = { raw: null, type: "ext_resource", attrs, entries: [], trailing: [""] };
+  const block: SceneBlock = makeBlock({ type: "ext_resource", attrs });
+  appendBlankLine(block);
 
   let at = blocks.length;
   let lastExt = -1;

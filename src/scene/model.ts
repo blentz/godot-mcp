@@ -1,14 +1,14 @@
 import { GodotMcpError } from "../core/errors.js";
 
-export interface SceneEntry {
-  key: string;
-  /** The literal separator between key and value, e.g. " = " or "=". Preserved for byte-exactness. */
-  sep: string;
-  /** Raw source text of the value, exactly as written. May span multiple lines. */
-  value: string;
-  /** Non-entry lines (blank lines, comments) immediately following this entry, verbatim. */
-  after: string[];
-}
+/**
+ * One line of a block's body, in document order. An `entry` is a parsed `key = value` line
+ * (whose value may span multiple source lines); a `raw` line is anything else — a blank line
+ * or a comment — kept verbatim. There is deliberately no separate "trailing lines" concept:
+ * a block's body is just `items` read top to bottom, which is what serialization walks.
+ */
+export type SceneItem =
+  | { kind: "entry"; key: string; sep: string; value: string }
+  | { kind: "raw"; text: string };
 
 export interface SceneBlock {
   /**
@@ -22,14 +22,8 @@ export interface SceneBlock {
   type: string | null;
   /** Heading attributes. Values keep their raw source token, including any surrounding quotes. */
   attrs: Record<string, string>;
-  entries: SceneEntry[];
-  /**
-   * Non-entry lines (blank lines, comments), verbatim. Holds the lines between the heading
-   * and the first entry; if the block has no entries at all, it holds every non-entry line
-   * in the block. Lines that follow a later entry live on that entry's `after` array instead
-   * — see `blockTail` for the array that currently represents "the end of this block".
-   */
-  trailing: string[];
+  /** The block's body: entries and raw (blank/comment) lines, in the order they appear in the file. */
+  items: SceneItem[];
   /**
    * Line ending detected when this block was parsed ("\n" or "\r\n"). Set by parseSceneFile
    * on every block it produces, so it survives even if a caller keeps only some blocks.
@@ -37,6 +31,12 @@ export interface SceneBlock {
    * serializeSceneFile treats a missing value as "\n".
    */
   lineEnding?: "\n" | "\r\n";
+}
+
+type EntryItem = Extract<SceneItem, { kind: "entry" }>;
+
+function isEntry(item: SceneItem): item is EntryItem {
+  return item.kind === "entry";
 }
 
 const HEADING = /^\[([a-z_]+)(?:\s+(.*))?\]$/;
@@ -205,14 +205,9 @@ function analyzeLineEndings(text: string): { ending: "\n" | "\r\n"; lines: strin
 export function parseSceneFile(text: string): SceneBlock[] {
   const { ending, lines } = analyzeLineEndings(text);
   const blocks: SceneBlock[] = [];
-  let current: SceneBlock = { raw: null, type: null, attrs: {}, entries: [], trailing: [], lineEnding: ending };
-  let pending: SceneEntry | null = null;
+  let current: SceneBlock = { raw: null, type: null, attrs: {}, items: [], lineEnding: ending };
+  let pending: EntryItem | null = null;
   let depth = 0;
-
-  const pushNonEntryLine = (line: string) => {
-    if (current.entries.length > 0) current.entries[current.entries.length - 1].after.push(line);
-    else current.trailing.push(line);
-  };
 
   for (const line of lines) {
     if (pending !== null) {
@@ -227,30 +222,30 @@ export function parseSceneFile(text: string): SceneBlock[] {
 
     const heading = HEADING.exec(line);
     if (heading) {
-      // Omit an entirely empty preamble block (no heading of its own, and no entries or
-      // trailing lines) so that a file beginning directly with a heading yields that heading
-      // as blocks[0]. It contributes nothing to serialization, so dropping it is round-trip
-      // safe. The test MUST be `current.type !== null`, not `blocks.length > 0`: with the
-      // latter, a first block that is a real heading carrying no entries and no trailing
-      // lines — e.g. `[gd_scene format=3]` followed immediately by `[node …]` — was itself
-      // dropped, silently deleting the heading from the file.
-      if (current.type !== null || current.entries.length > 0 || current.trailing.length > 0) {
+      // Omit an entirely empty preamble block (no heading of its own, and no items) so that a
+      // file beginning directly with a heading yields that heading as blocks[0]. It
+      // contributes nothing to serialization, so dropping it is round-trip safe. The test MUST
+      // be `current.type !== null`, not `blocks.length > 0`: with the latter, a first block
+      // that is a real heading carrying no items — e.g. `[gd_scene format=3]` followed
+      // immediately by `[node …]` — was itself dropped, silently deleting the heading from
+      // the file.
+      if (current.type !== null || current.items.length > 0) {
         blocks.push(current);
       }
-      current = { raw: line, type: heading[1], attrs: parseAttrs(heading[2]), entries: [], trailing: [], lineEnding: ending };
+      current = { raw: line, type: heading[1], attrs: parseAttrs(heading[2]), items: [], lineEnding: ending };
       continue;
     }
 
     const kv = KV.exec(line);
     if (kv) {
-      const entry: SceneEntry = { key: kv[1], sep: kv[2], value: kv[3], after: [] };
-      current.entries.push(entry);
+      const entry: EntryItem = { kind: "entry", key: kv[1], sep: kv[2], value: kv[3] };
+      current.items.push(entry);
       depth = bracketDelta(kv[3]);
       if (depth > 0) pending = entry;
       continue;
     }
 
-    pushNonEntryLine(line);
+    current.items.push({ kind: "raw", text: line });
   }
 
   blocks.push(current);
@@ -275,10 +270,8 @@ export function serializeSceneFile(blocks: SceneBlock[]): string {
   const out: string[] = [];
   for (const block of blocks) {
     if (block.type !== null || block.raw !== null) out.push(renderHeading(block));
-    out.push(...block.trailing);
-    for (const e of block.entries) {
-      out.push(`${e.key}${e.sep}${e.value}`);
-      out.push(...e.after);
+    for (const item of block.items) {
+      out.push(item.kind === "entry" ? `${item.key}${item.sep}${item.value}` : item.text);
     }
   }
   return out.join(ending);
@@ -361,7 +354,23 @@ export function setAttr(block: SceneBlock, name: string, value: string): void {
 }
 
 export function getEntry(block: SceneBlock, key: string): string | undefined {
-  return block.entries.find((e) => e.key === key)?.value;
+  return block.items.find((i): i is EntryItem => isEntry(i) && i.key === key)?.value;
+}
+
+/**
+ * Read a block's entries, in document order, excluding raw (blank/comment) lines. The returned
+ * array is fresh — pushing or splicing it never affects the block, unlike the old `.entries`
+ * field — but each element is the very object stored in `block.items`, so a caller that mutates
+ * an element's `value` in place (as `rewriteNodeReferences` does) still writes through to the
+ * block, exactly as mutating `.entries[i].value` used to.
+ */
+export function entriesOf(block: SceneBlock): Array<{ key: string; sep: string; value: string }> {
+  return block.items.filter(isEntry);
+}
+
+/** Build an empty block from scratch: no items, heading rendered from `type`/`attrs`. */
+export function makeBlock(args: { type: string | null; attrs?: Record<string, string> }): SceneBlock {
+  return { raw: null, type: args.type, attrs: args.attrs ?? {}, items: [] };
 }
 
 /**
@@ -371,56 +380,49 @@ export function getEntry(block: SceneBlock, key: string): string | undefined {
  * stays " = "), otherwise " = ".
  */
 export function setEntry(block: SceneBlock, key: string, value: string, sep?: string): void {
-  const existing = block.entries.find((e) => e.key === key);
+  const existing = block.items.find((i): i is EntryItem => isEntry(i) && i.key === key);
   if (existing) {
     existing.value = value;
     return;
   }
-  const chosenSep = sep ?? block.entries[0]?.sep ?? " = ";
+  const firstEntry = block.items.find(isEntry);
+  const chosenSep = sep ?? firstEntry?.sep ?? " = ";
 
-  // If the block already has entries, the last entry's `after` may end with whitespace-only
+  // If the block already has entries, the end of `items` may hold a run of whitespace-only raw
   // lines that separate this block from the next one in the file. If we simply pushed the new
   // entry, it would land after that separator instead of before it, eroding the file's layout
-  // on every append. Pull any trailing whitespace-only lines off the last entry's `after`
-  // first, append the new entry, then move those lines onto the new entry's `after` so they
-  // stay at the very end of the block. Comment lines are left in place — they plausibly
-  // describe the entry they currently follow, so relocating them would be wrong.
+  // on every append. Find where that run starts and insert the new entry there, ahead of it.
+  // Comment lines are left in place — they plausibly describe the entry they currently follow,
+  // so relocating them (or treating them as part of the run) would be wrong.
   //
-  // When the block has NO entries yet, `block.trailing` is left completely untouched: those
-  // lines sit between the heading and the first entry, not between this block and the next.
-  // In project.godot, for example, Godot writes a blank line between a section heading and
-  // its first key — that blank belongs to the section's own layout, not to a separator, so it
-  // must stay right where it is once the first entry is appended.
-  const movedTrailer: string[] = [];
-  if (block.entries.length > 0) {
-    const tail = blockTail(block);
-    while (tail.length > 0 && /^\s*$/.test(tail[tail.length - 1])) {
-      movedTrailer.unshift(tail.pop()!);
+  // When the block has NO entries yet, this scan is skipped entirely and the new entry is
+  // appended at the very end of `items` (after any lines already there). In project.godot, for
+  // example, Godot writes a blank line between a section heading and its first key — that blank
+  // belongs to the section's own layout, not to a separator, so it must stay right where it is,
+  // before the first entry, once that entry is appended.
+  let insertAt = block.items.length;
+  if (firstEntry) {
+    while (insertAt > 0) {
+      const prev = block.items[insertAt - 1];
+      if (prev.kind === "raw" && /^\s*$/.test(prev.text)) insertAt--;
+      else break;
     }
   }
 
-  const newEntry: SceneEntry = { key, sep: chosenSep, value, after: movedTrailer };
-  block.entries.push(newEntry);
+  const newEntry: EntryItem = { kind: "entry", key, sep: chosenSep, value };
+  block.items.splice(insertAt, 0, newEntry);
 }
 
 export function removeEntry(block: SceneBlock, key: string): void {
-  const i = block.entries.findIndex((e) => e.key === key);
+  const i = block.items.findIndex((item) => isEntry(item) && item.key === key);
   if (i < 0) return;
-  const [removed] = block.entries.splice(i, 1);
-  // Reattach the removed entry's trailing lines so no verbatim content is dropped: they move
-  // to what is now the new tail of the block (the preceding entry's `after`, or `trailing` if
-  // the removed entry was first).
-  const target = i > 0 ? block.entries[i - 1].after : block.trailing;
-  target.push(...removed.after);
-}
-
-/** The array a line appended at the very end of this block belongs to. */
-export function blockTail(block: SceneBlock): string[] {
-  return block.entries.length > 0 ? block.entries[block.entries.length - 1].after : block.trailing;
+  // Raw lines around the removed entry are not attached to it — they are independent items in
+  // the sequence — so splicing out just this one item leaves them exactly where they already were.
+  block.items.splice(i, 1);
 }
 
 /** Append a blank line at the end of the block if it does not already end with one. */
-export function ensureTrailingBlankLine(block: SceneBlock): void {
-  const tail = blockTail(block);
-  if (tail.length === 0 || tail[tail.length - 1] !== "") tail.push("");
+export function appendBlankLine(block: SceneBlock): void {
+  const last = block.items.at(-1);
+  if (!last || last.kind !== "raw" || last.text !== "") block.items.push({ kind: "raw", text: "" });
 }

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
 import {
-  parseSceneFile, serializeSceneFile, setEntry, removeEntry, ensureTrailingBlankLine, quote, unquote,
+  parseSceneFile, serializeSceneFile, setEntry, removeEntry, entriesOf, makeBlock, appendBlankLine, quote, unquote,
   type SceneBlock,
 } from "../scene/model.js";
 import { readTextFile, writeTextFile, type WriteResult } from "../scene/io.js";
@@ -33,7 +33,7 @@ export async function getProjectSettings(projectRoot: string): Promise<Record<st
   const out: Record<string, string> = {};
   for (const block of blocks) {
     const section = sectionOf(block);
-    for (const e of block.entries) out[section ? `${section}/${e.key}` : e.key] = e.value;
+    for (const e of entriesOf(block)) out[section ? `${section}/${e.key}` : e.key] = e.value;
   }
   return out;
 }
@@ -51,7 +51,7 @@ function findOrCreateSection(blocks: SceneBlock[], section: string | null): Scen
   if (section === null) {
     const preamble = blocks[0];
     if (preamble && preamble.type === null) return preamble;
-    const fresh: SceneBlock = { raw: null, type: null, attrs: {}, entries: [], trailing: [] };
+    const fresh: SceneBlock = makeBlock({ type: null });
     blocks.unshift(fresh);
     return fresh;
   }
@@ -59,12 +59,12 @@ function findOrCreateSection(blocks: SceneBlock[], section: string | null): Scen
   const existing = blocks.find((b) => b.type === section);
   if (existing) return existing;
 
-  // Godot writes a blank line between a section heading and its first key, so this block keeps
-  // `trailing: [""]` — under the corrected model, `trailing` is exactly the lines that sit
-  // between the heading and the first entry.
-  const block: SceneBlock = { raw: null, type: section, attrs: {}, entries: [], trailing: [""] };
+  // Godot writes a blank line between a section heading and its first key, so this block gets
+  // one raw blank item up front — the item sequence's first line, ahead of the first entry.
+  const block: SceneBlock = makeBlock({ type: section });
+  appendBlankLine(block);
   const previous = blocks.at(-1);
-  if (previous) ensureTrailingBlankLine(previous);
+  if (previous) appendBlankLine(previous);
   blocks.push(block);
   return block;
 }
@@ -87,7 +87,7 @@ export async function setProjectSetting(
   const { section, entryKey } = splitSetting(key);
   const block = findOrCreateSection(blocks, section);
   if (value === null) removeEntry(block, entryKey);
-  else setEntry(block, entryKey, value, block.entries[0]?.sep ?? "=");
+  else setEntry(block, entryKey, value, entriesOf(block)[0]?.sep ?? "=");
   return writeProjectBlocks(projectRoot, blocks, dryRun);
 }
 
@@ -98,7 +98,7 @@ export async function listAutoloads(
   const section = blocks.find((b) => b.type === "autoload");
   if (!section) return [];
 
-  return section.entries.map((e) => {
+  return entriesOf(section).map((e) => {
     const raw = unquote(e.value) ?? "";
     const singleton = raw.startsWith("*");
     return { name: e.key, path: singleton ? raw.slice(1) : raw, singleton };
@@ -115,7 +115,7 @@ export async function setAutoload(
   const blocks = await readProjectBlocks(projectRoot);
   const section = findOrCreateSection(blocks, "autoload");
   if (scriptPath === null) removeEntry(section, name);
-  else setEntry(section, name, quote(`${singleton ? "*" : ""}${scriptPath}`), section.entries[0]?.sep ?? "=");
+  else setEntry(section, name, quote(`${singleton ? "*" : ""}${scriptPath}`), entriesOf(section)[0]?.sep ?? "=");
   return writeProjectBlocks(projectRoot, blocks, dryRun);
 }
 
@@ -124,7 +124,7 @@ export async function listInputActions(
 ): Promise<Array<{ name: string; raw: string }>> {
   const blocks = await readProjectBlocks(projectRoot);
   const section = blocks.find((b) => b.type === "input");
-  return section ? section.entries.map((e) => ({ name: e.key, raw: e.value })) : [];
+  return section ? entriesOf(section).map((e) => ({ name: e.key, raw: e.value })) : [];
 }
 
 export function registerProjectConfigTools(server: McpServer): void {

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   parseSceneFile, serializeSceneFile, getAttr, setAttr, getEntry, setEntry, removeEntry, quote, unquote,
+  entriesOf, makeBlock,
   type SceneBlock,
 } from "../../src/scene/model.js";
 import { GodotMcpError } from "../../src/core/errors.js";
@@ -105,7 +106,7 @@ describe("mutation helpers", () => {
   });
 
   it("setAttr on a from-scratch block renders from attrs", () => {
-    const block: SceneBlock = { raw: null, type: "node", attrs: {}, entries: [], trailing: [] };
+    const block: SceneBlock = { raw: null, type: "node", attrs: {}, items: [] };
     setAttr(block, "name", "Fresh");
     expect(serializeSceneFile([block])).toBe('[node name="Fresh"]');
   });
@@ -114,7 +115,7 @@ describe("mutation helpers", () => {
     const blocks = parseSceneFile(SAMPLE);
     const panel = blocks.find((b) => getAttr(b, "name") === "Panel")!;
     setEntry(panel, "layout_mode", "1");
-    expect(panel.entries.map((e) => e.key)).toEqual(["layout_mode", "script"]);
+    expect(entriesOf(panel).map((e) => e.key)).toEqual(["layout_mode", "script"]);
     expect(getEntry(panel, "layout_mode")).toBe("1");
   });
 
@@ -122,9 +123,10 @@ describe("mutation helpers", () => {
     const blocks = parseSceneFile(SAMPLE);
     const panel = blocks.find((b) => getAttr(b, "name") === "Panel")!;
     setEntry(panel, "modulate", "Color(1, 1, 1, 1)");
-    expect(panel.entries.at(-1)).toEqual({ key: "modulate", sep: " = ", value: "Color(1, 1, 1, 1)", after: [""] });
-    const script = panel.entries.find((e) => e.key === "script")!;
-    expect(script.after).toEqual([]);
+    expect(entriesOf(panel).at(-1)).toEqual({ kind: "entry", key: "modulate", sep: " = ", value: "Color(1, 1, 1, 1)" });
+    // The trailing blank line moved to sit after the new last entry, not after "script".
+    expect(panel.items.at(-1)).toEqual({ kind: "raw", text: "" });
+    expect(panel.items.at(-2)).toMatchObject({ kind: "entry", key: "modulate" });
   });
 
   it("removeEntry drops the key", () => {
@@ -217,7 +219,7 @@ describe("no-space key=value (project.godot style)", () => {
     const atlas = blocks.find((b) => b.type === "sub_resource")!;
     expect(getEntry(atlas, "0:0/0")).toBe("0");
     expect(getEntry(atlas, "3:0/0")).toBe("0");
-    expect(atlas.entries.map((e) => e.key)).toEqual([
+    expect(entriesOf(atlas).map((e) => e.key)).toEqual([
       "texture", "0:0/0", "1:0/0", "2:0/0", "3:0/0",
     ]);
   });
@@ -267,7 +269,7 @@ describe("CRLF files", () => {
 
   it("serializes an array of blocks built entirely from scratch with LF", () => {
     const blocks: ReturnType<typeof parseSceneFile> = [
-      { raw: '[node name="A" type="Node"]', type: "node", attrs: {}, entries: [{ key: "x", sep: " = ", value: "1", after: [] }], trailing: [] },
+      { raw: '[node name="A" type="Node"]', type: "node", attrs: {}, items: [{ kind: "entry", key: "x", sep: " = ", value: "1" }] },
     ];
     expect(serializeSceneFile(blocks)).toBe('[node name="A" type="Node"]\nx = 1');
   });
@@ -278,21 +280,21 @@ describe("setEntry separator inference", () => {
     const blocks = parseSceneFile("[application]\nconfig_version=5\n");
     const app = blocks.find((b) => b.type === "application")!;
     setEntry(app, "new_key", "1");
-    expect(app.entries.find((e) => e.key === "new_key")?.sep).toBe("=");
+    expect(entriesOf(app).find((e) => e.key === "new_key")?.sep).toBe("=");
   });
 
   it("infers ' = ' separator on a .tscn-style block", () => {
     const blocks = parseSceneFile(SAMPLE);
     const panel = blocks.find((b) => getAttr(b, "name") === "Panel")!;
     setEntry(panel, "new_key", "1");
-    expect(panel.entries.find((e) => e.key === "new_key")?.sep).toBe(" = ");
+    expect(entriesOf(panel).find((e) => e.key === "new_key")?.sep).toBe(" = ");
   });
 
   it("updating an existing entry preserves its original separator even if a sep is passed", () => {
     const blocks = parseSceneFile("[application]\nconfig_version=5\n");
     const app = blocks.find((b) => b.type === "application")!;
     setEntry(app, "config_version", "6", " = ");
-    expect(app.entries.find((e) => e.key === "config_version")?.sep).toBe("=");
+    expect(entriesOf(app).find((e) => e.key === "config_version")?.sep).toBe("=");
     expect(getEntry(app, "config_version")).toBe("6");
   });
 });
@@ -344,5 +346,60 @@ describe("setEntry append layout preservation", () => {
     const a = blocks.find((b) => getAttr(b, "name") === "A")!;
     setEntry(a, "key", "2");
     expect(serializeSceneFile(blocks)).toBe('[node name="A" type="Node"]\nkey = 2\n\n[node name="B" type="Node"]\n');
+  });
+});
+
+describe("ordered items model", () => {
+  it("stores heading-adjacent raw lines and entries in one document-ordered sequence", () => {
+    // parseSceneFile drops an entirely empty preamble (see "keeps a first heading" above), so a
+    // text starting directly with a heading and nothing before it yields exactly one block.
+    const text = `[node name="A" type="Node"]\n; leading note\nx = 1\n\ny = 2\n`;
+    const [block] = parseSceneFile(text);
+    // The final "raw:" is the empty line produced by the text's trailing "\n" — necessary for
+    // the file to round-trip byte-exactly (see the CRLF and interleaved-lines tests above).
+    expect(block.items.map((i) => (i.kind === "entry" ? `entry:${i.key}` : `raw:${i.text}`))).toEqual([
+      "raw:; leading note",
+      "entry:x",
+      "raw:",
+      "entry:y",
+      "raw:",
+    ]);
+  });
+
+  it("entriesOf returns entries in document order and excludes raw lines", () => {
+    const [block] = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n\ny = 2\n`);
+    expect(entriesOf(block).map((e) => e.key)).toEqual(["x", "y"]);
+  });
+
+  it("entriesOf returns a fresh array that does not alias block state", () => {
+    const [block] = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n`);
+    entriesOf(block).push({ key: "ghost", sep: " = ", value: "1" });
+    expect(entriesOf(block).map((e) => e.key)).toEqual(["x"]);
+  });
+
+  it("appending an entry places it before a trailing blank line", () => {
+    const text = `[node name="A" type="Node"]\nx = 1\n\n[node name="B" type="Node" parent="."]\n`;
+    const blocks = parseSceneFile(text);
+    setEntry(blocks[0], "y", "2");
+    expect(serializeSceneFile(blocks)).toBe(
+      `[node name="A" type="Node"]\nx = 1\ny = 2\n\n[node name="B" type="Node" parent="."]\n`
+    );
+  });
+
+  it("appending an entry does not move a trailing comment", () => {
+    const blocks = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n; note\n`);
+    setEntry(blocks[0], "y", "2");
+    expect(serializeSceneFile(blocks)).toBe(`[node name="A" type="Node"]\nx = 1\n; note\ny = 2\n`);
+  });
+
+  it("removeEntry drops the entry and keeps the raw lines that followed it", () => {
+    const blocks = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n\ny = 2\n`);
+    removeEntry(blocks[0], "x");
+    expect(serializeSceneFile(blocks)).toBe(`[node name="A" type="Node"]\n\ny = 2\n`);
+  });
+
+  it("makeBlock produces a block that serializes to just its heading", () => {
+    const block = makeBlock({ type: "ext_resource", attrs: { type: quote("Script"), path: quote("res://a.gd") } });
+    expect(serializeSceneFile([block])).toBe('[ext_resource type="Script" path="res://a.gd"]');
   });
 });

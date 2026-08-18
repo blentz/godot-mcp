@@ -1,4 +1,4 @@
-import { quote, setEntry, getAttr, setAttr, ensureTrailingBlankLine, type SceneBlock } from "./model.js";
+import { quote, setEntry, getAttr, setAttr, entriesOf, makeBlock, appendBlankLine, type SceneBlock } from "./model.js";
 import { buildNodeTree, descendantsOf, findNode, childrenOf, joinNodePath } from "./tree.js";
 import { GodotMcpError } from "../core/errors.js";
 
@@ -12,10 +12,10 @@ export function makeNodeBlock(args: {
   if (args.type) attrs.type = quote(args.type);
   attrs.parent = quote(args.parent);
 
-  const block: SceneBlock = { raw: null, type: "node", attrs, entries: [], trailing: [] };
-  // setEntry builds a well-formed SceneEntry and picks the right separator.
+  const block = makeBlock({ type: "node", attrs });
+  // setEntry builds a well-formed entry item and picks the right separator.
   for (const [key, value] of Object.entries(args.properties ?? {})) setEntry(block, key, value);
-  ensureTrailingBlankLine(block);
+  appendBlankLine(block);
   return block;
 }
 
@@ -30,7 +30,7 @@ export function insertNodeBlock(blocks: SceneBlock[], block: SceneBlock): void {
   const at = firstConnection !== -1 ? firstConnection : lastNode !== -1 ? lastNode + 1 : blocks.length;
 
   const previous = blocks[at - 1];
-  if (previous) ensureTrailingBlankLine(previous);
+  if (previous) appendBlankLine(previous);
 
   blocks.splice(at, 0, block);
 }
@@ -92,7 +92,7 @@ export function rewriteNodeReferences(
       }
     }
 
-    for (const entry of block.entries) {
+    for (const entry of entriesOf(block)) {
       entry.value = entry.value.replace(NODE_PATH, (whole, inner: string) => {
         if (!matchesPath(inner, oldPath)) return whole;
         changed++;
@@ -178,7 +178,7 @@ export function reparentNode(blocks: SceneBlock[], nodePath: string, newParentPa
   const insertAt = Math.max(...destinationSubtree) + 1;
 
   const previous = blocks[insertAt - 1];
-  if (previous) ensureTrailingBlankLine(previous);
+  if (previous) appendBlankLine(previous);
   blocks.splice(insertAt, 0, ...subtree);
 
   return newPath;

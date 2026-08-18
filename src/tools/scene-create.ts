@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
-import { serializeSceneFile, type SceneBlock } from "../scene/model.js";
+import { serializeSceneFile, makeBlock, appendBlankLine, type SceneBlock } from "../scene/model.js";
 import { makeNodeBlock } from "../scene/edit.js";
 import {
   existsInProject, readSceneFile, writeSceneFile, writeTextFile, type WriteResult,
@@ -9,13 +9,8 @@ import {
 import { ok, fail, requireProjectRoot } from "./shared.js";
 
 export function newSceneBlocks(rootName: string, rootType: string): SceneBlock[] {
-  const header: SceneBlock = {
-    raw: null,
-    type: "gd_scene",
-    attrs: { format: "3" },
-    entries: [],
-    trailing: [""],
-  };
+  const header: SceneBlock = makeBlock({ type: "gd_scene", attrs: { format: "3" } });
+  appendBlankLine(header);
   const rootNode = makeNodeBlock({ name: rootName, type: rootType, parent: "." });
   // The scene root carries no parent attribute.
   delete rootNode.attrs.parent;

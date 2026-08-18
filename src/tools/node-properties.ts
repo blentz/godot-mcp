@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
-import { removeEntry, setEntry } from "../scene/model.js";
+import { removeEntry, setEntry, entriesOf } from "../scene/model.js";
 import { buildNodeTree, findNode } from "../scene/tree.js";
 import { readSceneFile, writeSceneFile, type WriteResult } from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
@@ -19,7 +19,7 @@ export async function getNodeProperties(
   node: string
 ): Promise<Record<string, string>> {
   const { block } = await locate(projectRoot, scene, node);
-  return Object.fromEntries(block.entries.map((e) => [e.key, e.value]));
+  return Object.fromEntries(entriesOf(block).map((e) => [e.key, e.value]));
 }
 
 export async function setNodeProperty(

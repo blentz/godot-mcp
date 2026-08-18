@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { GodotMcpError } from "../core/errors.js";
 import {
-  parseSceneFile, serializeSceneFile, getAttr, setEntry, ensureTrailingBlankLine, quote, type SceneBlock,
+  parseSceneFile, serializeSceneFile, getAttr, setEntry, makeBlock, appendBlankLine, quote, type SceneBlock,
 } from "../scene/model.js";
 import { existsInProject, readTextFile, writeTextFile, type WriteResult } from "../scene/io.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
@@ -21,18 +21,13 @@ export async function createResource(
     );
   }
 
-  const header: SceneBlock = {
-    raw: null,
-    type: "gd_resource",
-    attrs: { type: quote(type), format: "3" },
-    entries: [],
-    trailing: [""],
-  };
+  const header: SceneBlock = makeBlock({ type: "gd_resource", attrs: { type: quote(type), format: "3" } });
+  appendBlankLine(header);
   // Build the body with setEntry so each entry is well-formed, then put the file's final
   // newline after the last entry rather than between the heading and the first entry.
-  const body: SceneBlock = { raw: null, type: "resource", attrs: {}, entries: [], trailing: [] };
+  const body: SceneBlock = makeBlock({ type: "resource" });
   for (const [key, value] of Object.entries(properties)) setEntry(body, key, value);
-  ensureTrailingBlankLine(body);
+  appendBlankLine(body);
 
   return writeTextFile(projectRoot, resPath, serializeSceneFile([header, body]), dryRun);
 }

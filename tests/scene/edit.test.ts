@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseSceneFile, serializeSceneFile, getAttr } from "../../src/scene/model.js";
+import { parseSceneFile, serializeSceneFile, getAttr, entriesOf } from "../../src/scene/model.js";
 import { makeNodeBlock, insertNodeBlock, removeNodeAndDescendants } from "../../src/scene/edit.js";
 import { buildNodeTree } from "../../src/scene/tree.js";
 
@@ -32,7 +32,7 @@ describe("makeNodeBlock", () => {
       properties: { energy: "0.5" },
     });
     expect(serializeSceneFile([block])).toContain("energy = 0.5");
-    expect(block.entries[0]).toEqual({ key: "energy", sep: " = ", value: "0.5", after: [""] });
+    expect(entriesOf(block)[0]).toEqual({ kind: "entry", key: "energy", sep: " = ", value: "0.5" });
   });
 
   it("puts the trailing blank line after the last entry, not after the heading", () => {
