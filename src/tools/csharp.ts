@@ -29,6 +29,17 @@ const SCRIPT_INFO_SCRIPT = path.resolve(
   "script_info.gd"
 );
 
+/** Same resolution reasoning as SCRIPT_INFO_SCRIPT above: resolved relative to this module so the
+ * "../../scripts/runtime/…" climb finds the file from both `src/` and compiled `dist/`. */
+const PROPERTY_CHECK_SCRIPT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "scripts",
+  "runtime",
+  "property_check.gd"
+);
+
 export interface ScriptMember {
   name: string;
   type: string;
@@ -358,6 +369,221 @@ export async function getScriptInfo(
   return summariseScriptInfo(result, command, resPath);
 }
 
+// ---------------------------------------------------------------------------------------------
+// validate_node_property
+// ---------------------------------------------------------------------------------------------
+
+export interface PropertyCheckReport extends ToolReport {
+  node: string;
+  effectiveType: string | null;
+  property: string;
+  exists: boolean;
+  source: "script" | "class" | "none";
+  propertyType: string | null;
+  suggestions: string[];
+}
+
+/** The helper (property_check.gd) never ran, or ran and printed nothing at all: MCP_CHECK_NODE
+ * is its very first line, printed unconditionally before anything that could fail — the same
+ * "first marker proves _initialize() was reached" reasoning script_info.gd uses. */
+function buildCheckHelperDidNotRunFinding(node: string, property: string): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `property_check.gd produced no evidence it ran while checking "${property}" on node "${node}": ` +
+      `no MCP_CHECK_NODE marker (the helper's first line) was seen. Godot may have failed to start ` +
+      `or crashed before reaching the script.`,
+    file: null,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+/** The helper reached a definite stop before it could even ask about the property: the scene
+ * failed to load, or the named node is not in it. This is deliberately a DIFFERENT outcome from
+ * "the property does not exist" — collapsing the two would send a caller hunting for a typo in
+ * the wrong name. */
+function buildCheckErrorFinding(node: string, message: string): Finding {
+  const isMissingNode = message === "no such node";
+  return {
+    severity: "error",
+    source: "godot",
+    message: isMissingNode
+      ? `No node at "${node}": property_check.gd could not find it in the instantiated scene.`
+      : `property_check.gd could not check node "${node}": ${message}.`,
+    file: null,
+    line: null,
+    column: null,
+    code: isMissingNode ? "NODE_NOT_FOUND" : "FILE_NOT_FOUND",
+  };
+}
+
+/** The helper started and found the node, but never reached MCP_CHECK_DONE — killed or crashed
+ * mid-run. Whatever partial evidence arrived must not be read as a completed answer. */
+function buildCheckIncompleteFinding(node: string, property: string): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `property_check.gd never reached its MCP_CHECK_DONE marker while checking "${property}" on ` +
+      `node "${node}" — the run may have been killed before finishing, so whether the property ` +
+      `exists has not been established.`,
+    file: null,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+/** A timeout must always explain itself with a finding (Task 1's rule, applied here too), even
+ * when every marker up to MCP_CHECK_DONE had already landed before Godot hung on shutdown. */
+function buildCheckTimeoutFinding(node: string, property: string, durationMs: number): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message: `validate_node_property timed out after ${durationMs}ms checking "${property}" on node "${node}".`,
+    file: null,
+    line: null,
+    column: null,
+    code: null,
+  };
+}
+
+/** Parses one MCP_CHECK_FOUND marker value, formatted by property_check.gd as
+ * `source|typeId|typeString`, where source is "script", "class", or "none". */
+function parseFound(raw: string): { source: "script" | "class" | "none"; propertyType: string | null } {
+  const [rawSource = "none", , typeName = ""] = raw.split("|");
+  const source: "script" | "class" | "none" =
+    rawSource === "script" || rawSource === "class" ? rawSource : "none";
+  return { source, propertyType: source === "none" ? null : typeName || null };
+}
+
+/**
+ * Pure, testable summary of a property_check.gd run.
+ *
+ * The governing distinction (per the task): "this node does not exist" and "this property does
+ * not exist on this node" are DIFFERENT answers. A node that could not be found is a failed run
+ * (`ok: false`) — reporting it as "property absent" would send a caller hunting for a typo in the
+ * wrong name. A property that genuinely does not exist on a node that WAS found is a successful
+ * answer (`ok: true`, `exists: false`), not a failure — the question was answered.
+ *
+ * As with summariseScriptInfo, every claimed cause rests on positive evidence: the helper never
+ * running at all (no MCP_CHECK_NODE), a definite stop before the property question could even be
+ * asked (MCP_CHECK_ERROR — scene failed to load, or no such node), and an incomplete run (no
+ * MCP_CHECK_DONE) are kept as distinct findings. Markers are read from stderr only, per Phase 2's
+ * one-stream rule, and a timeout always gets its own explicit finding — findings already collected
+ * before a timeout are preserved, never discarded.
+ */
+export function summarisePropertyCheck(
+  result: RunResult,
+  command: string,
+  node: string,
+  property: string
+): PropertyCheckReport {
+  const findings: Finding[] = [];
+
+  const helperRan = collectMarkers(result.stderr, "MCP_CHECK_NODE:").length > 0;
+  const errorMarker = collectMarkers(result.stderr, "MCP_CHECK_ERROR:");
+  const typeMarker = collectMarkers(result.stderr, "MCP_CHECK_TYPE:");
+  const effectiveType = typeMarker.length > 0 ? typeMarker[0] : null;
+  const foundMarker = collectMarkers(result.stderr, "MCP_CHECK_FOUND:");
+  const suggestions = collectMarkers(result.stderr, "MCP_CHECK_NEAR:");
+  const done = collectMarkers(result.stderr, "MCP_CHECK_DONE:").length > 0;
+
+  let source: "script" | "class" | "none" = "none";
+  let propertyType: string | null = null;
+  let exists = false;
+
+  if (!helperRan) {
+    findings.push(buildCheckHelperDidNotRunFinding(node, property));
+  } else if (errorMarker.length > 0) {
+    findings.push(buildCheckErrorFinding(node, errorMarker[0]));
+  } else if (!done || foundMarker.length === 0) {
+    // Either DONE was never reached, or (should not normally happen, but is not trusted blindly)
+    // DONE arrived without the helper ever printing its FOUND verdict — both are "incomplete",
+    // not "property absent".
+    findings.push(buildCheckIncompleteFinding(node, property));
+  } else {
+    const parsed = parseFound(foundMarker[0]);
+    source = parsed.source;
+    propertyType = parsed.propertyType;
+    exists = source !== "none";
+  }
+
+  // A timeout always explains itself, even if every marker including MCP_CHECK_DONE had already
+  // arrived before Godot hung on shutdown — timedOut must never be the only signal of failure.
+  if (result.timedOut) {
+    findings.push(buildCheckTimeoutFinding(node, property, result.durationMs));
+  }
+
+  const verdictOk =
+    !result.timedOut && helperRan && errorMarker.length === 0 && done && foundMarker.length > 0;
+
+  return {
+    ...baseReport(result, command, findings, verdictOk),
+    node,
+    effectiveType,
+    property,
+    exists,
+    source,
+    propertyType,
+    suggestions,
+  };
+}
+
+export interface PropertyCheckOptions {
+  timeoutMs?: number;
+  /** Godot binary path; overrides discovery. */
+  binary?: string;
+}
+
+/**
+ * Ask Godot whether `property` actually exists on `node` in `scene` — checked against both the
+ * node's attached script and the class it extends (ClassDB, inherited included), run headless
+ * through a small helper script that instantiates the scene for real.
+ *
+ * There is deliberately no gate here comparable to getScriptInfo's NOT_MONO_BINARY check: this
+ * tool never loads a `.cs` script directly, only the scene and whatever script is already
+ * attached to the target node, so it works against any Godot binary that can run the project.
+ */
+export async function checkNodeProperty(
+  projectRoot: string,
+  scene: string,
+  node: string,
+  property: string,
+  opts: PropertyCheckOptions = {}
+): Promise<PropertyCheckReport> {
+  if (!(await existsInProject(projectRoot, scene))) {
+    throw new GodotMcpError("FILE_NOT_FOUND", `No such scene: ${scene}.`);
+  }
+  const resPath = scene.startsWith("res://") ? scene : `res://${scene.replace(/^\/+/, "")}`;
+
+  const { binary } = await requireGodot(projectRoot, opts.binary);
+  const args = godotArgs(projectRoot, ["--script", PROPERTY_CHECK_SCRIPT]);
+  const command = `${binary} ${args.join(" ")}`;
+
+  const result = await runProcess(binary, args, {
+    cwd: projectRoot,
+    timeoutMs: opts.timeoutMs ?? 60_000,
+    env: { ...process.env, MCP_SCENE: resPath, MCP_NODE: node, MCP_PROP: property },
+  });
+  return summarisePropertyCheck(result, command, node, property);
+}
+
+/** Exported as a constant so its wording is directly testable rather than only reachable through
+ * a live MCP client. */
+export const VALIDATE_NODE_PROPERTY_DESCRIPTION =
+  "Check whether a property actually exists on a node — against both its attached script and the " +
+    "class it extends (inherited properties included) — by instantiating the scene headlessly in " +
+    "Godot. Answers two DIFFERENT questions distinctly: a node that cannot be found is a failed " +
+    "run (ok: false), never reported as the property being absent; a property that genuinely does " +
+    "not exist on a node that WAS found is a successful answer (ok: true, exists: false), not a " +
+    "failure. When the property is absent, `suggestions` lists near-name matches (e.g. a " +
+    '"positon" typo suggesting "position") scored by string similarity, case-insensitively, so a ' +
+    'lowercase guess like "speed" still matches a PascalCase C# export "Speed".';
+
 /** Exported as a constant so its wording is directly testable rather than only reachable through
  * a live MCP client. */
 export const CSHARP_SCRIPT_INFO_DESCRIPTION =
@@ -396,6 +622,35 @@ export function registerCsharpTools(server: McpServer): void {
       try {
         const root = requireProjectRoot(project);
         const report = await getScriptInfo(root, script, { timeoutMs: timeout_ms, binary });
+        return ok(report);
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "validate_node_property",
+    {
+      description: VALIDATE_NODE_PROPERTY_DESCRIPTION,
+      inputSchema: {
+        scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
+        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
+        property: z.string().describe('Property name to check, e.g. "position", "visible", "Speed".'),
+        project: z.string().optional().describe(
+          "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
+        ),
+        timeout_ms: z.number().int().min(1000).max(3600000).optional().describe(
+          "Maximum milliseconds to wait for the check to complete; default 60000. Reporting timeout " +
+            "as a failed run is guaranteed."
+        ),
+        binary: z.string().optional().describe("Godot binary path; overrides discovery."),
+      },
+    },
+    async ({ scene, node, property, project, timeout_ms, binary }) => {
+      try {
+        const root = requireProjectRoot(project);
+        const report = await checkNodeProperty(root, scene, node, property, { timeoutMs: timeout_ms, binary });
         return ok(report);
       } catch (e) {
         return fail(e);

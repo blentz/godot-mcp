@@ -2,7 +2,12 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { summariseScriptInfo, getScriptInfo, CSHARP_SCRIPT_INFO_DESCRIPTION } from "../../src/tools/csharp.js";
+import {
+  summariseScriptInfo,
+  getScriptInfo,
+  CSHARP_SCRIPT_INFO_DESCRIPTION,
+  summarisePropertyCheck,
+} from "../../src/tools/csharp.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
@@ -240,4 +245,53 @@ describe("getScriptInfo — Finding 2: always spawns, never trusts detectAssembl
 
     fs.rmSync(root, { recursive: true, force: true });
   }, 15_000);
+});
+
+// Task 2: validate_node_property. A node's properties come from two places — the script
+// attached to it, and the class it extends — and property_check.gd (scripts/runtime/) reports
+// which one, if either, actually holds the queried name.
+describe("summarisePropertyCheck", () => {
+  const found = (src: string, t = "3", tn = "float") =>
+    `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: p\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_FOUND: ${src}|${t}|${tn}\nMCP_CHECK_DONE: 1\n`;
+
+  it("reports a property defined by the attached script", () => {
+    const r = summarisePropertyCheck(R(found("script")), "godot", ".", "p");
+    expect(r).toMatchObject({ ok: true, exists: true, source: "script", propertyType: "float", effectiveType: "Node2D" });
+  });
+
+  it("reports a property inherited from the class", () => {
+    const r = summarisePropertyCheck(R(found("class", "5", "Vector2")), "godot", ".", "position");
+    expect(r).toMatchObject({ ok: true, exists: true, source: "class", propertyType: "Vector2" });
+  });
+
+  it("suggests the near name for a transposition typo", () => {
+    // Measured: similarity("positon","position") = 0.769, above the helper's 0.6 floor.
+    // Substring matching, which this plan originally specified, scores this pair false.
+    const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: positon\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_NEAR: position\nMCP_CHECK_FOUND: none||\nMCP_CHECK_DONE: 1\n`;
+    const r = summarisePropertyCheck(R(text), "godot", ".", "positon");
+    expect(r.exists).toBe(false);
+    expect(r.ok).toBe(true); // the question was answered; the answer is "no"
+    expect(r.suggestions).toContain("position");
+  });
+
+  it("does not treat the script's category header as a property", () => {
+    // Measured: a C# node with no exports still reports one type-0 entry named
+    // after its class. Matching it would answer "yes" for a property that is
+    // really the class name.
+    const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: FloorController\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_FOUND: none||\nMCP_CHECK_DONE: 1\n`;
+    const r = summarisePropertyCheck(R(text), "godot", ".", "FloorController");
+    expect(r.exists).toBe(false);
+  });
+
+  it("fails when the node does not exist, rather than reporting the property absent", () => {
+    const text = `MCP_CHECK_NODE: Nope\nMCP_CHECK_PROP: x\nMCP_CHECK_ERROR: no such node\n`;
+    const r = summarisePropertyCheck(R(text), "godot", "Nope", "x");
+    expect(r.ok).toBe(false);
+    expect(r.exists).toBe(false);
+  });
+
+  it("fails when the helper never reached DONE", () => {
+    const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: x\nMCP_CHECK_TYPE: Node2D\n`;
+    expect(summarisePropertyCheck(R(text), "godot", ".", "x").ok).toBe(false);
+  });
 });
