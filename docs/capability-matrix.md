@@ -30,7 +30,7 @@ No tool in this server is built on an assumption; each row below was measured, n
 | P8 | C# runtime stack traces | **PASS** | An exception thrown in `_Ready()` produces a full trace on stderr including the absolute source path and line number (`ProbeThrow.cs:line 16`), plus the Godot bridge frames. |
 | P9 | Mono binary detection | **PASS** | The `--version` string contains `.mono.`, and the distribution ships a sibling `GodotSharp/` directory. Both discriminate a mono build from the GDScript-only Fedora build without running a compile. |
 | P10 | `--build-solutions` diagnostics | **FAIL (partial)** | On a C# compile error, `--build-solutions` reports only `ERROR: An EditorPlugin build callback failed.` and `the build callback failed. Aborting.` — no error code, file, or line. `dotnet build` on the same broken source yields fully structured diagnostics: `<abs-path>(line,col): error CS0029: <message> [<csproj>]`. |
-| P11 | GDScript validation | **PASS** | `--check-only -s <script>` emits `SCRIPT ERROR: Parse Error: <message>` with `at: GDScript::reload (res://broken.gd:5)` — file and line are parseable. Exit-code behaviour was not cleanly measured (the probe piped output, so `$?` reflected the pipeline, not Godot); diagnostics must be taken from stderr, not the exit status, until that is re-measured. |
+| P11 | GDScript validation | **PASS** | `--check-only -s <script>` emits `SCRIPT ERROR: Parse Error: <message>` with `at: GDScript::reload (res://broken.gd:5)` — file and line are parseable. **Exit-code caveat SUPERSEDED by P11b below** — it was re-measured on 2026-08-18 and the exit code is meaningful; the original probe was invalidated by piping output. |
 
 ## Design consequences
 
