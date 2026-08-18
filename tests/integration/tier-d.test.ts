@@ -46,6 +46,12 @@ const GODOT = process.env.GODOT_TEST_BINARY ?? "";
 const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
 const hasDisplayEnv = Boolean(process.env.DISPLAY) || Boolean(process.env.WAYLAND_DISPLAY);
 const d = hasGodot && hasDisplayEnv ? describe : describe.skip;
+// Final review, Minor 3 ("Minor 4" in the coordinator's fix-round message): the true-no-display
+// case (P30) needs the OPPOSITE of `d`'s gate — it deliberately clears DISPLAY/WAYLAND_DISPLAY for
+// the duration of its one test, regardless of what the ambient environment has, so it must not be
+// skipped just because a display happens to be present. Gated on `hasGodot` alone; see the
+// `describe("Tier D — capture_screenshot with no display at all (P30)"` block below.
+const gdOnly = hasGodot ? describe : describe.skip;
 
 if (!hasGodot) {
   // eslint-disable-next-line no-console
@@ -210,6 +216,123 @@ d("Tier D — capture_screenshot against a real Godot binary and a real display"
           timeoutMs: 120_000,
         })
       ).rejects.toMatchObject({ code: "PATH_OUTSIDE_PROJECT" });
+    },
+    120_000
+  );
+
+  // Final review, Minor 3 ("Minor 4"): MCP_SHOT_SAVEERR had no live coverage at all — the only
+  // thing exercising it was a throwaway reviewer probe. Reachable in one line: an existing but
+  // non-writable (0555) output directory, so the render succeeds and only the disk write fails.
+  it(
+    "a real save_png failure (0555 output directory) reports ok:false with the real cause, not a speculative one",
+    async () => {
+      const readonlyDir = path.join(root, "readonly");
+      fs.mkdirSync(readonlyDir, { mode: 0o555 });
+      try {
+        const r = await captureScreenshot(root, {
+          scene: "res://Main.tscn",
+          out: "readonly/shot-saveerr.png",
+          frame: 1,
+          binary: GODOT,
+          timeoutMs: 120_000,
+        });
+        expect(r.ok).toBe(false);
+        expect(r.imageWritten).toBe(false);
+        expect(r.outPath).toBeNull();
+        // The real cause is named; the (final review, Minor 2) fix means no adjacent "may have
+        // been killed" speculation rides along with it.
+        expect(r.findings.some((f) => /could not write the PNG/.test(f.message))).toBe(true);
+        expect(r.findings.some((f) => /may have been killed/.test(f.message))).toBe(false);
+      } finally {
+        fs.chmodSync(readonlyDir, 0o755);
+      }
+    },
+    120_000
+  );
+
+  // Final review, Minor 3 ("Minor 4"): the content-based exemption's own success case (final
+  // review, Major #1) had no live coverage either — it was pinned only by a pasted stderr fixture
+  // in tests/tools/visual.test.ts. `DISPLAY` is cleared for the duration of this one call so Godot
+  // hits the real X11-negotiation-fails-falls-back-to-Wayland path this exemption exists for,
+  // while `WAYLAND_DISPLAY` (this block's own gating requirement) stays set so the fallback can
+  // actually succeed.
+  it(
+    "DISPLAY unset with a working Wayland fallback still captures successfully (the exemption's own success case, live)",
+    async () => {
+      const hadDisplay = Object.prototype.hasOwnProperty.call(process.env, "DISPLAY");
+      const savedDisplay = process.env.DISPLAY;
+      delete process.env.DISPLAY;
+      try {
+        const r = await captureScreenshot(root, {
+          scene: "res://Main.tscn",
+          out: "shot-wayland-fallback.png",
+          frame: 1,
+          binary: GODOT,
+          timeoutMs: 120_000,
+        });
+        expect(r.ok).toBe(true);
+        expect(r.imageWritten).toBe(true);
+        expect(r.distinctColors).toBeGreaterThanOrEqual(1);
+      } finally {
+        if (hadDisplay) process.env.DISPLAY = savedDisplay;
+      }
+    },
+    120_000
+  );
+});
+
+gdOnly("Tier D — capture_screenshot with no display at all (P30)", () => {
+  let root: string;
+
+  beforeAll(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-it-tier-d-nodisplay-"));
+    fs.writeFileSync(
+      path.join(root, "project.godot"),
+      `config_version=5\n\n[application]\n\nconfig/name="tier-d-nodisplay"\nrun/main_scene="res://Main.tscn"\n\n` +
+        `[display]\n\nwindow/size/viewport_width=320\nwindow/size/viewport_height=240\n`
+    );
+    fs.writeFileSync(path.join(root, "Main.tscn"), MAIN_TSCN);
+  });
+
+  afterAll(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // Final review, Minor 3 ("Minor 4"): the P30 true-no-display branch — the only producer of the
+  // DISPLAY_REQUIRED code and of buildDisplayObservationFinding in a real run — had no live
+  // coverage; only a hand-written stderr fixture in tests/tools/visual.test.ts, and a reviewer's
+  // throwaway probe. DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR and XDG_SESSION_TYPE are all cleared
+  // for the duration of this one call — the same combination the capability matrix's P30 row was
+  // measured with — regardless of what this file's own `d`-gated block needed to have set.
+  it(
+    "a genuine no-display environment reports DISPLAY_REQUIRED, never a blank success",
+    async () => {
+      const keys = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE"] as const;
+      const saved: Partial<Record<(typeof keys)[number], string>> = {};
+      for (const k of keys) {
+        if (Object.prototype.hasOwnProperty.call(process.env, k)) saved[k] = process.env[k];
+        delete process.env[k];
+      }
+      try {
+        const r = await captureScreenshot(root, {
+          scene: "res://Main.tscn",
+          out: "shot-nodisplay.png",
+          frame: 1,
+          binary: GODOT,
+          timeoutMs: 120_000,
+        });
+        expect(r.ok).toBe(false);
+        expect(r.displayAvailable).toBe(false);
+        expect(r.imageWritten).toBe(false);
+        expect(r.findings.some((f) => f.code === "DISPLAY_REQUIRED")).toBe(true);
+        // The observation finding: what was detected, never a promised remedy (P30).
+        expect(r.findings.some((f) => /has not been verified/i.test(f.message))).toBe(true);
+        expect(fs.existsSync(path.join(root, "shot-nodisplay.png"))).toBe(false);
+      } finally {
+        for (const k of keys) {
+          if (k in saved) process.env[k] = saved[k];
+        }
+      }
     },
     120_000
   );

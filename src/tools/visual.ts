@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { runProcess, type RunResult } from "../cli/process.js";
-import { parseBothStreams, parseGodotOutput, type Finding } from "../cli/parse.js";
+import { parseBothStreams, type Finding } from "../cli/parse.js";
 import { collectMarkers } from "../cli/markers.js";
 import { requireGodot } from "../cli/godot.js";
 import { resolveInProject, toResPath } from "../core/paths.js";
@@ -60,16 +60,41 @@ import { baseReport, type ToolReport } from "./report.js";
  *      (mirrors `summariseScriptInfo`'s `buildInfoAmbiguousFinding` in csharp.ts) — ported here as a
  *      second, independent defense rather than relying on (1) alone.
  *
- * Review round 1, Major #3: a benign, RECOVERED display-driver error (e.g. `ERROR: X11 Display is
- * not available` immediately followed by a successful Wayland fallback — measured live, an ordinary
- * Wayland-only Linux desktop with `DISPLAY` unset) used to flip `ok` to false even though the
- * capture that followed was genuine and complete. The fix is positional, not a whitelist of error
- * text (never match on "X11"/"Wayland" strings): an engine error at or after the first helper marker
- * (MCP_SHOT_SCENE) is a real runtime failure and always flips the verdict, preserving Phase 3's
- * fail-safe convention where it is meaningful; an engine error strictly BEFORE it is startup/driver
- * diagnostics and is reported as a finding but does not by itself flip `ok` — provided the run went
- * on to reach MCP_SHOT_DONE. A run that never reaches DONE still fails regardless of any of this,
- * which is what keeps a genuine no-display run (P30) failing correctly.
+ * Review round 1, Major #3 (SUPERSEDED — see "Final review, Major #1" below): a benign, RECOVERED
+ * display-driver error (`ERROR: X11 Display is not available` immediately followed by a successful
+ * Wayland fallback) used to flip `ok` to false even though the capture that followed was genuine
+ * and complete. The original fix made this POSITIONAL: any engine error strictly before the first
+ * helper marker (MCP_SHOT_SCENE) was treated as non-fatal startup diagnostics whenever the run
+ * still reached MCP_SHOT_DONE. That generalised from exactly one measured case to a whole class,
+ * and the generalisation was wrong.
+ *
+ * Final review, Major #1: reproduced live, twice, against a real Godot binary and display — a
+ * project with a broken autoload prints three genuine `severity:"error"` engine findings BEFORE
+ * `MCP_SHOT_SCENE` (Godot reports autoload failures during startup, which is always before
+ * `_initialize` runs), then captures fine and reaches DONE anyway. The old positional rule reported
+ * `ok:true` for that run — the autoload never entered the tree, so whatever it would have
+ * contributed to the scene is silently missing from the screenshot, and the caller is handed a
+ * confident success for a demonstrably broken run. Every project-level startup failure Godot has
+ * occupies that same pre-marker position, so the positional rule exempted precisely the errors that
+ * matter most.
+ *
+ * Replaced with a narrow, CONTENT-based exemption: the fatal-error check now runs against the
+ * already-built `engineFindings` array (never a second, independent parse of the raw stream — the
+ * two could otherwise silently drift apart) and exempts ONLY a finding whose message is exactly the
+ * display-driver negotiation error (`X11 Display is not available`), and only when the run went on
+ * to reach MCP_SHOT_DONE. Every other engine error is fatal regardless of where in the stream it
+ * appears. This is safe in the direction that matters: a true no-display run reaches DONE for
+ * neither this nor any other reason (P30 — zero helper markers at all when there is really no
+ * display), so the exemption can never mask a real display failure; and narrowing from "before the
+ * marker" to "this one specific message" moves the tool's failure mode from false-positive (calling
+ * a broken run good) to false-negative (calling a good run bad only in the exotic case of a second,
+ * distinct benign pre-marker error this exemption does not cover) — the correct direction to err for
+ * a tool whose entire purpose is not lying about success.
+ *
+ * `MCP_SHOT_SCENE` — the one marker the positional rule depended on and the anchor everything else
+ * is read relative to — gets the same multiplicity guard every other marker already has (`LOADED`,
+ * `SIZE`, `COLORS`, `WROTE`, `DONE`): more than one occurrence is ambiguous and fails outright,
+ * rather than trusting the first `.exec` match.
  *
  * Markers are read from stderr only (capture.gd emits every one via printerr(), per Phase 2's
  * one-stream rule for marker/diagnostic correlation), and the run is trusted complete only when
@@ -102,6 +127,16 @@ export interface ScreenshotReport extends ToolReport {
   looksBlank: boolean;
   displayAvailable: boolean;
 }
+
+/**
+ * Final review, Major #1: the ONLY engine error message exempted from flipping `ok`, and only when
+ * the run also reached MCP_SHOT_DONE — see `summariseScreenshot`'s doc comment for why this replaced
+ * the earlier positional rule (it exempted every pre-marker engine error, including genuinely fatal
+ * startup failures like a broken autoload) and why a narrow, exact, content-based match is the safe
+ * shape for this exemption: matched by string equality against `Finding.message` — never a substring
+ * or case-insensitive match — precisely so it stays as narrow as the one case it is measured against.
+ */
+const DISPLAY_NEGOTIATION_ERROR_MESSAGE = "X11 Display is not available";
 
 /** P30/P29: the only two positive-evidence routes to DISPLAY_REQUIRED — the helper never started
  * at all (no display to run the main loop against), or it started, loaded the scene, and then hit a
@@ -280,24 +315,17 @@ export function summariseScreenshot(
   // Every other Tier B tool parses Godot's own ERROR:/WARNING: diagnostics unconditionally, ahead
   // of any marker-based branch — an unrelated engine error printed anywhere during the run must
   // never be silently dropped just because capture.gd's own markers looked clean. This is the
-  // complete, unfiltered set; the positional split below (Major #3) only decides which subset is
-  // allowed to flip `ok`, it never hides anything from `findings`.
+  // complete, unfiltered set; `hasFatalEngineErrors` below (Final review, Major #1) is always a
+  // FILTER over this same array, never a second, independent parse, so the reported set and the
+  // fatal set cannot drift apart.
   const engineFindings = parseBothStreams(result);
   findings.push(...engineFindings);
 
-  // Review round 1, Major #3: positional, not text-matched. An engine error at or after the first
-  // helper marker (MCP_SHOT_SCENE) is a real runtime failure; one strictly before it is startup/
-  // driver diagnostics (e.g. a recovered "X11 Display is not available" immediately followed by a
-  // working Wayland fallback) and must not by itself fail an otherwise-genuine, DONE-terminated
-  // capture. Godot's stdout-only failures (P16) predate any helper marker by construction — the
-  // script cannot have run yet — so stdout errors are always fatal, same as before.
-  const sceneLineMatch = /^MCP_SHOT_SCENE:.*$/m.exec(result.stderr);
-  const postMarkerStderr = sceneLineMatch ? result.stderr.slice(sceneLineMatch.index) : result.stderr;
-  const hasFatalEngineErrors =
-    parseGodotOutput(result.stdout).some((f) => f.severity === "error") ||
-    parseGodotOutput(postMarkerStderr).some((f) => f.severity === "error");
-
-  const helperRan = collectMarkers(result.stderr, "MCP_SHOT_SCENE:").length > 0;
+  // Final review, Major #1: MCP_SHOT_SCENE now gets the same multiplicity guard every other marker
+  // has — see this function's doc comment for why the positional rule that used to depend on it
+  // (unguarded) is gone.
+  const sceneMarker = collectMarkers(result.stderr, "MCP_SHOT_SCENE:");
+  const helperRan = sceneMarker.length > 0;
 
   let width: number | null = null;
   let height: number | null = null;
@@ -314,6 +342,10 @@ export function summariseScreenshot(
     // _initialize, which is what an unavailable display looks like.
     displayAvailable = false;
     findings.push(buildDisplayRequiredFinding(scenePath, "no-markers"));
+  } else if (sceneMarker.length > 1) {
+    // Final review, Major #1: MCP_SHOT_SCENE's own multiplicity guard — see this function's doc
+    // comment.
+    findings.push(buildAmbiguousFinding(scenePath, "MCP_SHOT_SCENE", sceneMarker.length));
   } else {
     // Major #1/#2: MCP_SHOT_LOADERR is checked by NAME, across the full stream, before anything
     // anchored on MCP_SHOT_LOADED's position is trusted — this is what stays correct even when a
@@ -382,11 +414,17 @@ export function summariseScreenshot(
 
             // A post-anchor MCP_SHOT_SAVEERR is capture.gd's save_png-failed path — rendering
             // succeeded but the write to disk did not. Distinct BY NAME from a load failure.
+            //
+            // Final review, Minor 2: SAVEERR and "never reached DONE" are the SAME event here —
+            // capture.gd returns immediately after printing SAVEERR, by design, so DONE is never
+            // going to follow it. Reporting both used to pair the real cause with a speculative
+            // "may have been killed before finishing" on every single save failure. Never speculate
+            // when the cause is already known: buildIncompleteFinding only fires when DONE is
+            // missing for some OTHER, genuinely unexplained reason.
             const saveErrMarker = collectMarkers(trusted, "MCP_SHOT_SAVEERR:");
             if (saveErrMarker.length > 0) {
               findings.push(buildSaveFailedFinding(scenePath, outPath, saveErrMarker[0]));
-            }
-            if (!done) {
+            } else if (!done) {
               findings.push(buildIncompleteFinding(scenePath));
             }
           }
@@ -406,6 +444,19 @@ export function summariseScreenshot(
   // part of this computation — a legitimately empty scene with a working display renders exactly
   // this, and must still be ok:true.
   const looksBlank = distinctColors === 1;
+
+  // Final review, Major #1: a FILTER over the already-built `engineFindings` array — never a second,
+  // independent parse (the drift the review flagged: two parses of the same text can silently
+  // diverge from each other and from what `findings` actually reports). Content-based, not
+  // positional: the ONLY exemption is a finding whose message is exactly the display-driver
+  // negotiation error, and only when the run went on to reach MCP_SHOT_DONE (a true no-display run
+  // never does, per P30, so this can never mask one). Every other engine error is fatal regardless
+  // of where in the stream it appeared — including every flavour of Godot's own startup diagnostics
+  // (a broken autoload, a missing autoload script, …), which is exactly the class the old positional
+  // rule wrongly exempted.
+  const hasFatalEngineErrors = engineFindings.some(
+    (f) => f.severity === "error" && !(done && f.message === DISPLAY_NEGOTIATION_ERROR_MESSAGE)
+  );
 
   const verdictOk =
     !result.timedOut &&
@@ -677,7 +728,10 @@ export const CAPTURE_SCREENSHOT_DESCRIPTION =
     "the report states only what was actually observed in the environment — whether DISPLAY and " +
     "WAYLAND_DISPLAY are set, and whether xvfb-run is on PATH — as evidence, not a remedy: whether " +
     "a virtual display would resolve the failure has not been verified on the environment this was " +
-    "measured from.";
+    "measured from. Fail-safe, with one narrow, measured exception: an unrelated engine error " +
+    "printed anywhere during the run also sets ok: false, EXCEPT a display-driver negotiation error " +
+    "(\"X11 Display is not available\") that the run recovered from on its own (e.g. falling back " +
+    "to Wayland) and still completed — check `findings` for why before trusting ok alone.";
 
 export function registerVisualTools(server: McpServer): void {
   server.registerTool(

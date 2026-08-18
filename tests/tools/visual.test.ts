@@ -143,7 +143,65 @@ MCP_SHOT_LOADERR: scene failed to load
     expect(r.ok).toBe(false);
   });
 
-  it("Major #3: a recovered display-driver error (X11 unavailable, Wayland fallback succeeds) does not fail an honest, complete capture", () => {
+  it("Final review, Major #1: a broken autoload's startup errors (before the first marker) still fail the run — this is the hole the old positional rule left open", () => {
+    // Real stderr, captured live against a real Godot 4.7 (mono) binary: a project with an
+    // autoload pointed at a .gd file with a syntax error. Godot always reports autoload failures
+    // during startup — i.e. before capture.gd's _initialize runs, so before MCP_SHOT_SCENE — and
+    // the run then captures fine and reaches DONE anyway (the broken autoload never entered the
+    // tree, but nothing about that stops the rest of the scene from rendering). The old positional
+    // rule ("an engine error strictly before the first marker does not flip ok, provided DONE was
+    // reached") reported this as ok:true. It must not: the caller is handed a confident success for
+    // a demonstrably broken run.
+    const text = `SCRIPT ERROR: Parse Error: Expected parameter name.
+          at: GDScript::reload (res://broken.gd:3)
+ERROR: Failed to load script "res://broken.gd" with error "Parse error".
+   at: load (modules/gdscript/gdscript_resource_format.cpp:46)
+ERROR: Failed to instantiate an autoload, script 'res://broken.gd' does not inherit from 'Node'.
+   at: start (main/main.cpp:4535)
+MCP_SHOT_SCENE: res://Main.tscn
+MCP_SHOT_LOADED: 1
+MCP_SHOT_SIZE: 1152x648
+MCP_SHOT_COLORS: 2|4d4d4d
+MCP_SHOT_WROTE: /tmp/autoload-shot.png
+MCP_SHOT_DONE: 1
+`;
+    const r = summariseScreenshot(R(text), "godot", "res://Main.tscn", 1);
+    expect(r.ok).toBe(false);
+    // The findings are still all there for a caller who reads them — this tool has never silently
+    // swallowed an engine diagnostic, even while `ok` was wrong about them.
+    expect(r.findings.filter((f) => f.severity === "error").length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("Final review, Major #1: the ONLY exemption is the exact display-driver negotiation message — a different pre-marker error is still fatal", () => {
+    // Guards against a too-broad re-implementation of the exemption (e.g. matching on "ERROR:"
+    // occurring before the marker again, or on any substring of the X11 message).
+    const text = `ERROR: Something else entirely went wrong at startup.
+MCP_SHOT_SCENE: res://Main.tscn
+MCP_SHOT_LOADED: 1
+MCP_SHOT_SIZE: 320x240
+MCP_SHOT_COLORS: 2|1933cc
+MCP_SHOT_WROTE: /p/shot.png
+MCP_SHOT_DONE: 1
+`;
+    const r = summariseScreenshot(R(text), "godot", "res://Main.tscn", 1);
+    expect(r.ok).toBe(false);
+  });
+
+  it("Final review, Major #1: MCP_SHOT_SCENE appearing more than once is ambiguous, never trusted", () => {
+    const text = `MCP_SHOT_SCENE: res://Main.tscn\nMCP_SHOT_SCENE: res://Main.tscn\nMCP_SHOT_LOADED: 1\nMCP_SHOT_SIZE: 320x240\nMCP_SHOT_COLORS: 2|1933cc\nMCP_SHOT_WROTE: /p/s.png\nMCP_SHOT_DONE: 1\n`;
+    const r = summariseScreenshot(R(text), "godot", "res://Main.tscn", 1);
+    expect(r.ok).toBe(false);
+  });
+
+  it("Final review, Minor 2: a save_png failure reports the real cause, not a speculative 'may have been killed'", () => {
+    const text = `MCP_SHOT_SCENE: res://Main.tscn\nMCP_SHOT_LOADED: 1\nMCP_SHOT_SIZE: 320x240\nMCP_SHOT_COLORS: 2|1933cc\nMCP_SHOT_SAVEERR: save_png failed with 7\n`;
+    const r = summariseScreenshot(R(text), "godot", "res://Main.tscn", 1);
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => /could not write the PNG/.test(f.message))).toBe(true);
+    expect(r.findings.some((f) => /may have been killed/.test(f.message))).toBe(false);
+  });
+
+  it("the display-driver exemption still requires the same content-based rule the description promises (X11-unavailable, recovered, does not fail an honest, complete capture)", () => {
     // Real stderr, captured live on this machine: DISPLAY unset, WAYLAND_DISPLAY set, run through
     // the actual capture.gd (no --headless) against a real Godot 4.7 binary. Godot logs
     // "ERROR: X11 Display is not available", falls back to Wayland, and captures perfectly.
@@ -173,9 +231,10 @@ WARNING: 2 ObjectDB instances were leaked at exit (run with \`--verbose\` for de
     expect(r.findings.some((f) => /X11 Display is not available/.test(f.message))).toBe(true);
   });
 
-  it("Major #3, the other direction: an engine error AFTER the first helper marker still fails the run", () => {
-    // Same positional rule, opposite side: a runtime error is never benign just because DONE was
-    // also reached — this is what keeps the fail-safe convention meaningful, not merely absent.
+  it("a non-exempt engine error after DONE still fails the run, same as any other unrelated error", () => {
+    // The content-based exemption is narrow by message, not by position — an unrelated runtime
+    // error is never benign just because DONE was also reached. This is what keeps the fail-safe
+    // convention meaningful, not merely absent.
     const text = `MCP_SHOT_SCENE: res://Main.tscn
 MCP_SHOT_LOADED: 1
 MCP_SHOT_SIZE: 320x240
