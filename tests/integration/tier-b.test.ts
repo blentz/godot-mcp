@@ -25,7 +25,7 @@ import { validateScript, checkShaders } from "../../src/tools/validate.js";
 import { runProject } from "../../src/tools/run.js";
 import { getClassDoc } from "../../src/tools/docs.js";
 import { buildCsharp, buildGodotArtifacts } from "../../src/tools/build.js";
-import { checkNodeProperty, getScriptInfo, type ScriptInfoReport } from "../../src/tools/csharp.js";
+import { checkNodeProperty, getScriptInfo } from "../../src/tools/csharp.js";
 
 const GODOT = process.env.GODOT_TEST_BINARY ?? "";
 const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
@@ -479,9 +479,14 @@ d("Tier B — validate_node_property and csharp_script_info against a real Godot
  * builds run 30-60s. `Plain.cs` (no fixture-file counterpart; a plain no-export class) lives in
  * the same project/csproj as `Widget.cs` specifically so the one build covers both, since the
  * "built assembly, zero exports" contrast case needs a *second* built script, not a second build.
- * The P24 case is deliberately LAST in this block: it destroys the built assembly
- * (`.godot/mono` removed) to prove the negative, so everything else that needs the assembly runs
- * before it.
+ *
+ * Review round 1 fix: the P24 case previously ran last and reused `.godot/mono`-deleted state
+ * plus module-scope report variables another test had populated — order-dependent, and it crashed
+ * outright under `vitest -t "P24"` and cascaded failures under `--sequence.shuffle.tests`. It is
+ * now fully self-sufficient: it copies the built fixture to its own throwaway directory, deletes
+ * `.godot/mono` only in that copy (leaving the shared `root` untouched for every other case), and
+ * computes its own "built" comparison data locally rather than reading state another test left
+ * behind. No test in this block depends on another having run first or in any particular order.
  */
 function writeFxProject(root: string): void {
   fs.writeFileSync(
@@ -523,8 +528,6 @@ function writeFxProject(root: string): void {
 
 dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C# assembly (Task 3)", () => {
   let root: string;
-  let widgetBuiltReport: ScriptInfoReport;
-  let plainReport: ScriptInfoReport;
 
   beforeAll(async () => {
     root = freshProject("csharp-built");
@@ -545,7 +548,6 @@ dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C
     "csharp_script_info on a built C# script reports its base type and both exports, with the measured type ids and hints",
     async () => {
       const report = await getScriptInfo(root, "res://Widget.cs", { binary: GODOT, timeoutMs: 60_000 });
-      widgetBuiltReport = report;
 
       expect(report.ok).toBe(true);
       expect(report.assemblyBuilt).toBe(true);
@@ -572,7 +574,6 @@ dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C
     "csharp_script_info on a built C# class with NO exports reports ok:true, assemblyBuilt:true, zero properties, NO findings — must stay distinct from ASSEMBLY_NOT_BUILT",
     async () => {
       const report = await getScriptInfo(root, "res://Plain.cs", { binary: GODOT, timeoutMs: 60_000 });
-      plainReport = report;
 
       expect(report.ok).toBe(true);
       expect(report.assemblyBuilt).toBe(true);
@@ -617,6 +618,39 @@ dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C
   );
 
   it(
+    "validate_node_property resolves a non-root C# node (Child, a Sprite2D) and finds texture with source: class, type Object",
+    async () => {
+      const report = await checkNodeProperty(root, "res://Main.tscn", "Child", "texture", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(true);
+      expect(report.exists).toBe(true);
+      expect(report.source).toBe("class");
+      expect(report.effectiveType).toBe("Sprite2D");
+      // Measured (task-3-property-expectations.md): Variant type 24 (Object), not a
+      // resource-specific type.
+      expect(report.propertyType).toBe("Object");
+    },
+    30_000
+  );
+
+  it(
+    "validate_node_property rejects Widget, the C# script's own type-0 category header, as not a real property — the exact defect class this phase's Critical was about, now pinned on the C# side too",
+    async () => {
+      const report = await checkNodeProperty(root, "res://Main.tscn", ".", "Widget", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(true);
+      expect(report.exists).toBe(false);
+    },
+    30_000
+  );
+
+  it(
     "validate_node_property on a NONEXISTENT node fails with NODE_NOT_FOUND, and never reports the property as merely absent",
     async () => {
       const report = await checkNodeProperty(root, "res://Main.tscn", "NoSuchNode", "position", {
@@ -636,7 +670,7 @@ dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C
   );
 
   it(
-    "validate_node_property suggests the right near-name for a transposition typo and for a case-only miss (lowercase guess vs. PascalCase C# export)",
+    "validate_node_property suggests the right near-name for a transposition typo and for a case-only miss, suggests nothing for a bogus name, and still answers a real built-in (position) as source: class",
     async () => {
       const positon = await checkNodeProperty(root, "res://Main.tscn", ".", "positon", {
         binary: GODOT,
@@ -653,40 +687,66 @@ dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C
       });
       expect(speedLower.exists).toBe(false);
       expect(speedLower.suggestions).toContain("Speed");
+
+      // Measured (task-3-property-expectations.md): correctly suggests nothing.
+      const bogus = await checkNodeProperty(root, "res://Main.tscn", ".", "totally_bogus", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+      expect(bogus.exists).toBe(false);
+      expect(bogus.suggestions).toEqual([]);
+
+      const position = await checkNodeProperty(root, "res://Main.tscn", ".", "position", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+      expect(position.exists).toBe(true);
+      expect(position.source).toBe("class");
+      expect(position.propertyType).toBe("Vector2");
     },
     30_000
   );
 
   it(
-    "P24 — an unbuilt C# assembly reports ok:false, assemblyBuilt:false, ASSEMBLY_NOT_BUILT — contrasted directly against the built cases above, which is the whole reason this phase exists",
+    "P24 — an unbuilt C# assembly reports ok:false, assemblyBuilt:false, ASSEMBLY_NOT_BUILT, never an empty-but-successful result. Self-sufficient: safe to run alone (`vitest -t P24`) or in any order",
     async () => {
-      const monoDir = path.join(root, ".godot", "mono");
+      // Deliberately does not read state left behind by another test, and mutates a COPY of the
+      // fixture rather than the shared `root` — this test must be safe standalone (`vitest -t
+      // "P24"`) and under any test order/shuffle, not only when it happens to run after the other
+      // cases in this block.
+      const unbuiltRoot = freshProject("csharp-unbuilt");
+      fs.cpSync(root, unbuiltRoot, { recursive: true });
+      const monoDir = path.join(unbuiltRoot, ".godot", "mono");
       expect(fs.existsSync(monoDir)).toBe(true); // sanity: there is a real built assembly to remove
       fs.rmSync(monoDir, { recursive: true, force: true });
 
-      const report = await getScriptInfo(root, "res://Widget.cs", { binary: GODOT, timeoutMs: 60_000 });
+      const [unbuilt, builtWidget, builtPlainNoExports] = await Promise.all([
+        getScriptInfo(unbuiltRoot, "res://Widget.cs", { binary: GODOT, timeoutMs: 60_000 }),
+        // Computed locally, from the still-intact shared `root`, rather than borrowed from
+        // another test's report — this is the "built" comparison data for the contrast below.
+        getScriptInfo(root, "res://Widget.cs", { binary: GODOT, timeoutMs: 60_000 }),
+        getScriptInfo(root, "res://Plain.cs", { binary: GODOT, timeoutMs: 60_000 }),
+      ]);
 
       // Measured (task-3-fixture.md): MCP_INFO_LOADED: true, MCP_INFO_BASE: "" (empty) — load()
       // itself succeeds; only introspection comes back empty.
-      expect(report.ok).toBe(false);
-      expect(report.assemblyBuilt).toBe(false);
-      const finding = report.findings.find((f) => f.code === "ASSEMBLY_NOT_BUILT");
+      expect(unbuilt.ok).toBe(false);
+      expect(unbuilt.assemblyBuilt).toBe(false);
+      const finding = unbuilt.findings.find((f) => f.code === "ASSEMBLY_NOT_BUILT");
       expect(finding).toBeDefined();
-      expect(report.properties).toEqual([]);
+      expect(unbuilt.properties).toEqual([]);
 
-      // The contrast this phase exists to prove: this genuinely-unbuilt result must never
-      // collapse into the same shape as either built case captured above — the same script,
-      // Widget.cs, WITH its assembly built (widgetBuiltReport), and a different script, Plain.cs,
-      // built but with genuinely zero exports (plainReport). Both of those are ok:true /
-      // assemblyBuilt:true; this one must be the opposite of both, on both fields.
-      expect(widgetBuiltReport.ok).toBe(true);
-      expect(widgetBuiltReport.assemblyBuilt).toBe(true);
-      expect(plainReport.ok).toBe(true);
-      expect(plainReport.assemblyBuilt).toBe(true);
-      expect(report.ok).not.toBe(widgetBuiltReport.ok);
-      expect(report.assemblyBuilt).not.toBe(plainReport.assemblyBuilt);
+      // The contrast this whole phase exists to prove: a genuinely unbuilt assembly must never
+      // collapse into the same shape as either the same script WITH its assembly built, or a
+      // different script that is built but has genuinely zero exports.
+      expect(builtWidget.ok).toBe(true);
+      expect(builtWidget.assemblyBuilt).toBe(true);
+      expect(builtPlainNoExports.ok).toBe(true);
+      expect(builtPlainNoExports.assemblyBuilt).toBe(true);
+
+      fs.rmSync(unbuiltRoot, { recursive: true, force: true });
     },
-    60_000
+    90_000
   );
 });
 
