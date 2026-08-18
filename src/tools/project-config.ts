@@ -1,0 +1,236 @@
+import fs from "node:fs/promises";
+import { z } from "zod";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { GodotMcpError } from "../core/errors.js";
+import { resolveInProject } from "../core/paths.js";
+import {
+  parseSceneFile, serializeSceneFile, setEntry, removeEntry, ensureTrailingBlankLine, quote, unquote,
+  type SceneBlock,
+} from "../scene/model.js";
+import { writeTextFile, type WriteResult } from "../scene/io.js";
+import { ok, fail, requireProjectRoot } from "./shared.js";
+
+const FILE = "res://project.godot";
+
+async function readProjectBlocks(projectRoot: string): Promise<SceneBlock[]> {
+  const abs = resolveInProject(projectRoot, FILE);
+  try {
+    return parseSceneFile(await fs.readFile(abs, "utf8"));
+  } catch {
+    throw new GodotMcpError("PROJECT_NOT_FOUND", `No project.godot at ${abs}.`);
+  }
+}
+
+function sectionOf(block: SceneBlock): string | null {
+  return block.type;
+}
+
+export async function getProjectSettings(projectRoot: string): Promise<Record<string, string>> {
+  const blocks = await readProjectBlocks(projectRoot);
+  const out: Record<string, string> = {};
+  for (const block of blocks) {
+    const section = sectionOf(block);
+    for (const e of block.entries) out[section ? `${section}/${e.key}` : e.key] = e.value;
+  }
+  return out;
+}
+
+function splitSetting(key: string): { section: string | null; entryKey: string } {
+  const i = key.indexOf("/");
+  if (i === -1) return { section: null, entryKey: key };
+  return { section: key.slice(0, i), entryKey: key.slice(i + 1) };
+}
+
+function findOrCreateSection(blocks: SceneBlock[], section: string | null): SceneBlock {
+  // Top-level keys live in the preamble: the leading block with no heading. A real project.godot
+  // always opens with `config_version=N`, so its preamble is non-empty and is retained by the
+  // parser. Guard anyway rather than trusting blocks[0] to be headingless.
+  if (section === null) {
+    const preamble = blocks[0];
+    if (preamble && preamble.type === null) return preamble;
+    const fresh: SceneBlock = { raw: null, type: null, attrs: {}, entries: [], trailing: [] };
+    blocks.unshift(fresh);
+    return fresh;
+  }
+
+  const existing = blocks.find((b) => b.type === section);
+  if (existing) return existing;
+
+  // Godot writes a blank line between a section heading and its first key, so this block keeps
+  // `trailing: [""]` — under the corrected model, `trailing` is exactly the lines that sit
+  // between the heading and the first entry.
+  const block: SceneBlock = { raw: null, type: section, attrs: {}, entries: [], trailing: [""] };
+  const previous = blocks.at(-1);
+  if (previous) ensureTrailingBlankLine(previous);
+  blocks.push(block);
+  return block;
+}
+
+async function writeProjectBlocks(
+  projectRoot: string,
+  blocks: SceneBlock[],
+  dryRun: boolean
+): Promise<WriteResult> {
+  return writeTextFile(projectRoot, FILE, serializeSceneFile(blocks), dryRun);
+}
+
+export async function setProjectSetting(
+  projectRoot: string,
+  key: string,
+  value: string | null,
+  dryRun: boolean
+): Promise<WriteResult> {
+  const blocks = await readProjectBlocks(projectRoot);
+  const { section, entryKey } = splitSetting(key);
+  const block = findOrCreateSection(blocks, section);
+  if (value === null) removeEntry(block, entryKey);
+  else setEntry(block, entryKey, value);
+  return writeProjectBlocks(projectRoot, blocks, dryRun);
+}
+
+export async function listAutoloads(
+  projectRoot: string
+): Promise<Array<{ name: string; path: string; singleton: boolean }>> {
+  const blocks = await readProjectBlocks(projectRoot);
+  const section = blocks.find((b) => b.type === "autoload");
+  if (!section) return [];
+
+  return section.entries.map((e) => {
+    const raw = unquote(e.value) ?? "";
+    const singleton = raw.startsWith("*");
+    return { name: e.key, path: singleton ? raw.slice(1) : raw, singleton };
+  });
+}
+
+export async function setAutoload(
+  projectRoot: string,
+  name: string,
+  scriptPath: string | null,
+  dryRun: boolean,
+  singleton = true
+): Promise<WriteResult> {
+  const blocks = await readProjectBlocks(projectRoot);
+  const section = findOrCreateSection(blocks, "autoload");
+  if (scriptPath === null) removeEntry(section, name);
+  else setEntry(section, name, quote(`${singleton ? "*" : ""}${scriptPath}`));
+  return writeProjectBlocks(projectRoot, blocks, dryRun);
+}
+
+export async function listInputActions(
+  projectRoot: string
+): Promise<Array<{ name: string; raw: string }>> {
+  const blocks = await readProjectBlocks(projectRoot);
+  const section = blocks.find((b) => b.type === "input");
+  return section ? section.entries.map((e) => ({ name: e.key, raw: e.value })) : [];
+}
+
+export function registerProjectConfigTools(server: McpServer): void {
+  server.registerTool(
+    "get_project_settings",
+    {
+      description: 'Read every project setting, keyed the way Godot names them, e.g. "application/config/name".',
+      inputSchema: { project: z.string().optional() },
+    },
+    async ({ project }) => {
+      try {
+        return ok(await getProjectSettings(requireProjectRoot(project)));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "set_project_setting",
+    {
+      description:
+        'Set or remove one project setting. `value` is a raw literal as stored in project.godot — ' +
+        '"640", "\\"Pyro3\\"". Omit `value` to remove the setting. Creates the section if needed.',
+      inputSchema: {
+        key: z.string().describe('e.g. "display/window/size/viewport_width".'),
+        value: z.string().optional(),
+        project: z.string().optional(),
+        dry_run: z.boolean().default(false),
+      },
+    },
+    async ({ key, value, project, dry_run }) => {
+      try {
+        return ok(await setProjectSetting(requireProjectRoot(project), key, value ?? null, dry_run));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "list_autoloads",
+    {
+      description: "List autoload singletons: name, script path, and whether it is registered as a singleton.",
+      inputSchema: { project: z.string().optional() },
+    },
+    async ({ project }) => {
+      try {
+        return ok(await listAutoloads(requireProjectRoot(project)));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "add_autoload",
+    {
+      description: "Register an autoload. Registers it as a singleton unless `singleton` is false.",
+      inputSchema: {
+        name: z.string(),
+        path: z.string().describe('Script or scene path, e.g. "res://autoload/GameState.cs".'),
+        singleton: z.boolean().default(true),
+        project: z.string().optional(),
+        dry_run: z.boolean().default(false),
+      },
+    },
+    async ({ name, path: scriptPath, singleton, project, dry_run }) => {
+      try {
+        return ok(await setAutoload(requireProjectRoot(project), name, scriptPath, dry_run, singleton));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "remove_autoload",
+    {
+      description: "Remove an autoload registration.",
+      inputSchema: {
+        name: z.string(),
+        project: z.string().optional(),
+        dry_run: z.boolean().default(false),
+      },
+    },
+    async ({ name, project, dry_run }) => {
+      try {
+        return ok(await setAutoload(requireProjectRoot(project), name, null, dry_run));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    "list_input_actions",
+    {
+      description:
+        "List input actions with their raw definitions. Read-only: writing input events is deferred until " +
+        "Godot's InputEvent serialization has been probed rather than guessed.",
+      inputSchema: { project: z.string().optional() },
+    },
+    async ({ project }) => {
+      try {
+        return ok(await listInputActions(requireProjectRoot(project)));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+}

@@ -1,0 +1,100 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  getProjectSettings, setProjectSetting, listAutoloads, setAutoload, listInputActions,
+} from "../../src/tools/project-config.js";
+
+const PROJECT = `config_version=5
+
+[application]
+
+config/name="Pyro3"
+run/main_scene="res://scenes/MainMenu.tscn"
+
+[autoload]
+
+GameState="*res://autoload/GameState.cs"
+Settings="res://autoload/Settings.cs"
+
+[input]
+
+move_left={
+"deadzone": 0.2,
+"events": []
+}
+`;
+
+let root: string;
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cfg-"));
+  fs.writeFileSync(path.join(root, "project.godot"), PROJECT);
+});
+
+afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+describe("getProjectSettings", () => {
+  it("flattens section and key into Godot's setting names", async () => {
+    const settings = await getProjectSettings(root);
+    expect(settings["application/config/name"]).toBe('"Pyro3"');
+    expect(settings["application/run/main_scene"]).toBe('"res://scenes/MainMenu.tscn"');
+  });
+
+  it("keeps top-level keys unprefixed", async () => {
+    expect((await getProjectSettings(root))["config_version"]).toBe("5");
+  });
+});
+
+describe("setProjectSetting", () => {
+  it("updates an existing setting", async () => {
+    await setProjectSetting(root, "application/config/name", '"Renamed"', false);
+    expect((await getProjectSettings(root))["application/config/name"]).toBe('"Renamed"');
+  });
+
+  it("adds a key to an existing section", async () => {
+    await setProjectSetting(root, "application/config/version", '"1.0"', false);
+    expect((await getProjectSettings(root))["application/config/version"]).toBe('"1.0"');
+  });
+
+  it("creates a section that did not exist", async () => {
+    await setProjectSetting(root, "display/window/size/viewport_width", "640", false);
+    expect(fs.readFileSync(path.join(root, "project.godot"), "utf8")).toContain("[display]");
+    expect((await getProjectSettings(root))["display/window/size/viewport_width"]).toBe("640");
+  });
+
+  it("honours dry_run", async () => {
+    const result = await setProjectSetting(root, "application/config/name", '"X"', true);
+    expect(result.written).toBe(false);
+    expect(fs.readFileSync(path.join(root, "project.godot"), "utf8")).toBe(PROJECT);
+  });
+});
+
+describe("autoloads", () => {
+  it("lists autoloads and flags singletons", async () => {
+    expect(await listAutoloads(root)).toEqual([
+      { name: "GameState", path: "res://autoload/GameState.cs", singleton: true },
+      { name: "Settings", path: "res://autoload/Settings.cs", singleton: false },
+    ]);
+  });
+
+  it("adds an autoload as a singleton by default", async () => {
+    await setAutoload(root, "Audio", "res://autoload/Audio.cs", false);
+    const found = (await listAutoloads(root)).find((a) => a.name === "Audio");
+    expect(found).toEqual({ name: "Audio", path: "res://autoload/Audio.cs", singleton: true });
+  });
+
+  it("removes an autoload when path is null", async () => {
+    await setAutoload(root, "Settings", null, false);
+    expect((await listAutoloads(root)).map((a) => a.name)).toEqual(["GameState"]);
+  });
+});
+
+describe("listInputActions", () => {
+  it("lists action names with their raw definitions", async () => {
+    const actions = await listInputActions(root);
+    expect(actions.map((a) => a.name)).toEqual(["move_left"]);
+    expect(actions[0].raw).toContain('"deadzone": 0.2');
+  });
+});

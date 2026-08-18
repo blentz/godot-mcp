@@ -7,6 +7,7 @@ import { registerNodePropertyTools } from "./tools/node-properties.js";
 import { registerSceneCreateTools } from "./tools/scene-create.js";
 import { registerResourceRefTools } from "./tools/resource-refs.js";
 import { registerScriptTools } from "./tools/scripts.js";
+import { registerProjectConfigTools } from "./tools/project-config.js";
 
 export function createServer(): McpServer {
   const server = new McpServer({ name: "godot-mcp", version: "0.1.0" });
@@ -17,6 +18,7 @@ export function createServer(): McpServer {
   registerSceneCreateTools(server);
   registerResourceRefTools(server);
   registerScriptTools(server);
+  registerProjectConfigTools(server);
   return server;
 }
 
