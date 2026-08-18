@@ -18,35 +18,51 @@ function isInside(root: string, candidate: string): boolean {
 }
 
 /**
- * Walk up from `p` until an ancestor that actually exists on disk is found. `p` itself may not
- * exist yet (a create), and neither may some of its parent directories (nested creates), so this
- * keeps climbing until it hits one that does. The project root always exists, so this terminates.
+ * Resolve every symlink in a path WITHOUT requiring the final component to exist.
+ * fs.realpath cannot be used directly: it throws for a path whose leaf is absent,
+ * and fs.stat cannot see a dangling symlink at all (it follows the link and reports
+ * ENOENT identically whether nothing is there or the link's target is absent — the
+ * exact ambiguity a dangling-symlink escape exploits). fs.lstat describes the link
+ * itself, so it can distinguish "no file here" from "a symlink to somewhere else".
  */
-async function nearestExistingAncestor(p: string): Promise<string> {
-  let current = p;
-  while (true) {
-    try {
-      await fs.stat(current);
-      return current;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return current;
-      current = parent;
-    }
+async function resolveLinks(p: string, depth = 0): Promise<string> {
+  if (depth > 40) {
+    throw new GodotMcpError("PATH_OUTSIDE_PROJECT", `Too many symlink levels resolving ${p}.`);
   }
+  const parent = path.dirname(p);
+  const realParent = parent === p ? p : await resolveLinks(parent, depth + 1);
+  const candidate = path.join(realParent, path.basename(p));
+  try {
+    const st = await fs.lstat(candidate); // lstat, NOT stat
+    if (st.isSymbolicLink()) {
+      const target = await fs.readlink(candidate);
+      const next = path.isAbsolute(target) ? target : path.join(realParent, target);
+      return resolveLinks(next, depth + 1);
+    }
+  } catch {
+    // Leaf does not exist yet — legitimate for a create.
+  }
+  return candidate;
 }
 
 /**
- * Defence in depth over the string-level jail: resolve symlinks and confirm the target
- * still lands inside the project. `resolveInProject` cannot see symlinks.
+ * Defence in depth over the string-level jail: resolve symlinks (including dangling ones,
+ * whose target does not exist yet) and confirm the target still lands inside the project.
+ * `resolveInProject` cannot see symlinks at all.
+ *
+ * Known accepted gap: there is a TOCTOU window between this check and the later write/read —
+ * a symlink could in principle be swapped after this returns but before the filesystem call
+ * that follows it. Closing that fully needs open() with O_NOFOLLOW plus fstat, which is
+ * disproportionate here: exploiting the window requires an attacker who already has concurrent
+ * write access inside the project, and at that point they could do equivalent damage directly
+ * without needing this race at all. Deliberately not closed.
  */
-async function assertRealPathInside(projectRoot: string, abs: string): Promise<void> {
-  const ancestor = await nearestExistingAncestor(abs);
-  const [realAncestor, realRoot] = await Promise.all([fs.realpath(ancestor), fs.realpath(projectRoot)]);
-  if (!isInside(realRoot, realAncestor)) {
+async function assertRealPathInside(projectRoot: string, abs: string, resPath: string): Promise<void> {
+  const [resolved, realRoot] = await Promise.all([resolveLinks(abs), fs.realpath(projectRoot)]);
+  if (!isInside(realRoot, resolved)) {
     throw new GodotMcpError(
       "PATH_OUTSIDE_PROJECT",
-      `Refusing to touch ${abs}: it resolves (via symlink) to ${realAncestor}, which is outside the project root ${realRoot}.`
+      `Refusing to touch ${resPath} (${abs}): it resolves (via symlink) to ${resolved}, which is outside the project root ${realRoot}.`
     );
   }
 }
@@ -61,7 +77,7 @@ async function readOrEmpty(abs: string): Promise<string> {
 
 export async function readSceneFile(projectRoot: string, resPath: string): Promise<SceneBlock[]> {
   const abs = resolveInProject(projectRoot, resPath);
-  await assertRealPathInside(projectRoot, abs);
+  await assertRealPathInside(projectRoot, abs, resPath);
   let text: string;
   try {
     text = await fs.readFile(abs, "utf8");
@@ -78,7 +94,7 @@ export async function writeTextFile(
   dryRun: boolean
 ): Promise<WriteResult> {
   const abs = resolveInProject(projectRoot, resPath);
-  await assertRealPathInside(projectRoot, abs);
+  await assertRealPathInside(projectRoot, abs, resPath);
   if (dryRun) {
     const before = await readOrEmpty(abs);
     return { path: resPath, written: false, diff: renderDiff(resPath, before, text) };
