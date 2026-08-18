@@ -10,6 +10,9 @@ text = "Go"
 [node name="Can" parent="." instance=ExtResource("1_can")]
 position = Vector2(10, 20)
 
+[node name="Nozzle" type="Node2D" parent="Can"]
+position = Vector2(4, 0)
+
 [editable path="Can"]
 
 [connection signal="pressed" from="Button" to="." method="_on_pressed"]
