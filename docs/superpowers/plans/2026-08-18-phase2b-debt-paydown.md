@@ -189,3 +189,78 @@ git commit -m "refactor: share collectMarkers and res:// normalisation instead o
 - Every row in the debt table above is either closed by a task or marked **accepted**.
 - No tool's `ok` verdict changed — shapes moved, decisions did not.
 - The Phase 2 decision record is updated to say nothing in it is outstanding.
+
+---
+
+## Task 3: `summariseRun` discards findings on timeout
+
+**Added 2026-08-18, found while verifying Task 1.**
+
+Phase 2's fix wave (item 8) established that a timeout branch must keep the findings parsed from output the process produced before it was killed — `runProcess` faithfully returns that output, and throwing it away loses the only diagnostic the run produced. That item named `summariseBuild` and `summariseTestRun`. It did not name `summariseRun`, which has the same defect and still has it.
+
+Measured after Task 1:
+
+```
+summariseRun({ stderr: "ERROR: Failed to instantiate an autoload, script X.\n   at: start (main/main.cpp:1)\n",
+               exitCode: null, timedOut: true, durationMs: 5000 }, "godot")
+  → ok: false, timedOut: true, findings: 0        ← the autoload error is parseable and was dropped
+```
+
+This matters more here than it did for the build tools. Capability-matrix P20 records that Godot can spawn a GUI dialog that outlives it, so a timed-out `run_project` is a real scenario rather than a corner case — and the errors Godot printed before the kill are exactly what the user needs.
+
+**Files:**
+- Modify: `src/tools/run.ts`
+- Test: `tests/tools/run.test.ts`
+
+**Interfaces:** unchanged.
+
+- [ ] **Step 1: Write the failing test**
+
+```ts
+it("keeps findings parsed from output produced before a timeout", () => {
+  const r = summariseRun(
+    {
+      stdout: "",
+      stderr: "ERROR: Failed to instantiate an autoload, script 'res://a.gd' does not inherit from 'Node'.\n   at: start (main/main.cpp:4535)\n",
+      exitCode: null,
+      timedOut: true,
+      durationMs: 5000,
+    },
+    "godot --headless"
+  );
+  expect(r.timedOut).toBe(true);
+  expect(r.ok).toBe(false);
+  expect(r.findings.length).toBeGreaterThan(0);
+  expect(r.findings[0].message).toContain("Failed to instantiate an autoload");
+});
+
+it("still reports ok:false for a timeout that produced no parseable output", () => {
+  const r = summariseRun(
+    { stdout: "", stderr: "", exitCode: null, timedOut: true, durationMs: 5000 },
+    "godot --headless"
+  );
+  expect(r).toMatchObject({ ok: false, timedOut: true });
+  expect(r.findings).toEqual([]);
+});
+```
+
+- [ ] **Step 2: Run and watch the first fail**
+
+Run: `npx vitest run tests/tools/run.test.ts`
+Expected: FAIL — `findings.length` is 0.
+
+- [ ] **Step 3: Implement**
+
+Parse both streams on the timeout path exactly as on the normal path, and keep the findings. `ok` stays false for a timeout regardless of what was parsed — a run that had to be killed did not succeed, whatever it printed first.
+
+- [ ] **Step 4: Check the same defect nowhere else survives**
+
+Grep every `summarise*` and every tool that handles `timedOut` for a branch that returns an empty findings array. `summariseBuild` and `summariseTestRun` were fixed in Phase 2; confirm they still keep findings, and report any other site with the same shape rather than fixing only the one named here.
+
+- [ ] **Step 5: Full suite and commit**
+
+```bash
+npm test
+git add src/tools/run.ts tests/tools/run.test.ts
+git commit -m "fix(run): keep findings parsed before a timeout, as the other summarisers do"
+```
