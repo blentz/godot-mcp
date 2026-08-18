@@ -13,6 +13,7 @@ import { registerProjectTools } from "./tools/projects.js";
 import { registerNodeMoveTools } from "./tools/node-move.js";
 import { registerBuildTools } from "./tools/build.js";
 import { registerTestTools } from "./tools/test.js";
+import { registerRunTools } from "./tools/run.js";
 
 export function createServer(): McpServer {
   const server = new McpServer({ name: "godot-mcp", version: "0.1.0" });
@@ -29,6 +30,7 @@ export function createServer(): McpServer {
   registerNodeMoveTools(server);
   registerBuildTools(server);
   registerTestTools(server);
+  registerRunTools(server);
   return server;
 }
 

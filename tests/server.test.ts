@@ -45,6 +45,9 @@ const EXPECTED_TOOLS = [
   "build_csharp",
   "build_godot_artifacts",
   "run_tests",
+  "run_project",
+  "stop_project",
+  "get_debug_output",
 ];
 
 /**
