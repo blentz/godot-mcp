@@ -1,0 +1,9 @@
+[xUnit.net 00:00:00.20]     MapGenTests.Always_solvable_across_shapes_levels_seeds [FAIL]
+  Failed MapGenTests.Always_solvable_across_shapes_levels_seeds [9 ms]
+  Error Message:
+   Rectangle L1 seed 1 unsolvable
+  Stack Trace:
+     at MapGenTests.Always_solvable_across_shapes_levels_seeds() in /home/u/game/tests/MapGenTests.cs:line 17
+   at System.Reflection.MethodBaseInvoker.InterpretedInvoke_Method(Object obj, IntPtr* args)
+
+Failed!  - Failed:     1, Passed:    45, Skipped:     0, Total:    46, Duration: 95 ms - Pyro3.Tests.dll (net10.0)

@@ -1,0 +1,11 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+/home/u/game/nodes/ProbeThrow.cs(7,17): error CS0029: Cannot implicitly convert type 'string' to 'int' [/home/u/game/Pyro3.csproj]
+/home/u/game/nodes/ProbeThrow.cs(8,9): error CS0103: The name 'UndefinedThing' does not exist in the current context [/home/u/game/Pyro3.csproj]
+
+Build FAILED.
+
+    0 Warning(s)
+    2 Error(s)
+
+Time Elapsed 00:00:00.92

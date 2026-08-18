@@ -1,0 +1,6 @@
+  Determining projects to restore...
+  Pyro3.Tests -> /home/u/game/tests/bin/Debug/net10.0/Pyro3.Tests.dll
+Test run for /home/u/game/tests/bin/Debug/net10.0/Pyro3.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+
+Passed!  - Failed:     0, Passed:    46, Skipped:     0, Total:    46, Duration: 652 ms - Pyro3.Tests.dll (net10.0)

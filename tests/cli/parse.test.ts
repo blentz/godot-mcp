@@ -1,0 +1,100 @@
+// tests/cli/parse.test.ts
+import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { parseGodotOutput, parseMsbuildDiagnostics, parseDotnetTestOutput } from "../../src/cli/parse.js";
+
+const fx = (n: string) => fs.readFileSync(path.join(import.meta.dirname, "../fixtures/output", n), "utf8");
+
+describe("parseGodotOutput", () => {
+  it("extracts a GDScript parse error with its file and line", () => {
+    const [f] = parseGodotOutput(fx("gdscript-parse-error.txt"));
+    expect(f).toMatchObject({
+      severity: "error",
+      source: "gdscript",
+      file: "res://broken.gd",
+      line: 4,
+    });
+    expect(f.message).toContain("Expected expression as the function argument");
+  });
+
+  it("extracts a shader error with its file and line", () => {
+    const findings = parseGodotOutput(fx("shader-error.txt"));
+    const shader = findings.find((f) => f.source === "shader")!;
+    expect(shader).toMatchObject({ file: "res://bad.gdshader", line: 4 });
+    expect(shader.message).toContain("Expected ',' or ')' after argument");
+  });
+
+  it("extracts a C# exception with the throwing frame's file and line", () => {
+    const findings = parseGodotOutput(fx("csharp-runtime-exception.txt"));
+    const cs = findings.find((f) => f.source === "csharp")!;
+    expect(cs.message).toContain("System.InvalidOperationException: probe-boom");
+    expect(cs.file).toBe("/home/u/game/nodes/ProbeThrow.cs");
+    expect(cs.line).toBe(16);
+  });
+
+  it("attributes the FIRST user frame, not a Godot-internal one", () => {
+    const cs = parseGodotOutput(fx("csharp-runtime-exception.txt")).find((f) => f.source === "csharp")!;
+    expect(cs.file).not.toContain("/root/godot/modules");
+  });
+
+  it("extracts engine errors that carry no file at all", () => {
+    const findings = parseGodotOutput(fx("godot-autoload-failure.txt"));
+    expect(findings).toHaveLength(2);
+    expect(findings[0]).toMatchObject({ severity: "error", source: "godot", file: null, line: null });
+    expect(findings[0].message).toContain("Failed to instantiate an autoload");
+  });
+
+  it("returns no findings for clean output", () => {
+    expect(parseGodotOutput("Godot Engine v4.7.stable.mono.official - https://godotengine.org\n")).toEqual([]);
+  });
+});
+
+describe("parseMsbuildDiagnostics", () => {
+  it("extracts every diagnostic with file, line, column and code", () => {
+    const findings = parseMsbuildDiagnostics(fx("msbuild-errors.txt"));
+    expect(findings).toHaveLength(2);
+    expect(findings[0]).toMatchObject({
+      severity: "error",
+      source: "msbuild",
+      file: "/home/u/game/nodes/ProbeThrow.cs",
+      line: 7,
+      column: 17,
+      code: "CS0029",
+    });
+    expect(findings[1].code).toBe("CS0103");
+  });
+
+  it("does not double-count the repeated summary block", () => {
+    const doubled = fx("msbuild-errors.txt") + "\n" + fx("msbuild-errors.txt");
+    expect(parseMsbuildDiagnostics(doubled)).toHaveLength(2);
+  });
+
+  it("returns nothing for a clean build", () => {
+    expect(parseMsbuildDiagnostics("  Determining projects to restore...\nBuild succeeded.\n")).toEqual([]);
+  });
+});
+
+describe("parseDotnetTestOutput", () => {
+  it("reads counts from a passing run", () => {
+    expect(parseDotnetTestOutput(fx("dotnet-test-passed.txt"))).toMatchObject({
+      passed: 46, failed: 0, skipped: 0, total: 46, durationMs: 652,
+    });
+  });
+
+  it("reads counts and per-test detail from a failing run", () => {
+    const r = parseDotnetTestOutput(fx("dotnet-test-failed.txt"))!;
+    expect(r).toMatchObject({ passed: 45, failed: 1, total: 46 });
+    expect(r.failures).toHaveLength(1);
+    expect(r.failures[0]).toMatchObject({
+      test: "MapGenTests.Always_solvable_across_shapes_levels_seeds",
+      file: "/home/u/game/tests/MapGenTests.cs",
+      line: 17,
+    });
+    expect(r.failures[0].message).toContain("Rectangle L1 seed 1 unsolvable");
+  });
+
+  it("returns null when the run never reached testing", () => {
+    expect(parseDotnetTestOutput(fx("msbuild-errors.txt"))).toBe(null);
+  });
+});

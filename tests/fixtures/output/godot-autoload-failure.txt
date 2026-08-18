@@ -1,0 +1,6 @@
+Godot Engine v4.7.stable.mono.official.5b4e0cb0f - https://godotengine.org
+
+ERROR: Failed to instantiate an autoload, script 'res://autoload/TuningStore.cs' does not inherit from 'Node'.
+   at: start (main/main.cpp:4535)
+ERROR: Cannot instantiate C# script because the associated class could not be found. Script: 'res://nodes/MainMenuNode.cs'. Make sure the script exists and contains a class definition with a name that matches the filename of the script exactly (it's case-sensitive).
+   at: can_instantiate (modules/mono/csharp_script.cpp:2358)
