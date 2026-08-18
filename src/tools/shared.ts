@@ -1,10 +1,8 @@
 import { findProjectRoot } from "../core/config.js";
 import { GodotMcpError, toErrorPayload } from "../core/errors.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
-export interface CallToolResult {
-  content: Array<{ type: "text"; text: string }>;
-  isError?: boolean;
-}
+export type { CallToolResult };
 
 export function requireProjectRoot(explicit?: string): string {
   const root = explicit ?? process.env.GODOT_PROJECT ?? findProjectRoot(process.cwd());
