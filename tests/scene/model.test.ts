@@ -143,6 +143,44 @@ describe("mutation helpers", () => {
     expect(block.raw).toBe(originalRaw);
   });
 
+  it("setAttr throws PARSE_FAILED naming the key on a duplicate-key heading (residual 2)", () => {
+    const text = '[node name="A" name="B" type="Node"]\n';
+    const [block] = parseSceneFile(text);
+    let caught: unknown;
+    try {
+      setAttr(block, "name", "NEW");
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(GodotMcpError);
+    expect((caught as GodotMcpError).code).toBe("PARSE_FAILED");
+    expect((caught as GodotMcpError).message).toContain("name");
+    // The refused write must not have mutated anything either.
+    expect(block.raw).toBe(text.slice(0, -1));
+  });
+
+  it("round-trips a duplicate-key heading byte-exactly when nothing is modified", () => {
+    const text = '[node name="A" name="B" type="Node"]\nfoo = 1\n';
+    const blocks = parseSceneFile(text);
+    expect(serializeSceneFile(blocks)).toBe(text);
+  });
+
+  it("getAttr on a duplicate-key heading still returns a value and does not throw", () => {
+    const text = '[node name="A" name="B" type="Node"]\n';
+    const [block] = parseSceneFile(text);
+    expect(() => getAttr(block, "name")).not.toThrow();
+    expect(getAttr(block, "name")).toBe("B");
+  });
+
+  it("does not false-flag a distinct key (class_name) or a value containing name= as a duplicate of name", () => {
+    const text =
+      '[node name="A" class_name="Foo" type="Node" tooltip="see name=1 for details"]\n';
+    const [block] = parseSceneFile(text);
+    expect(() => setAttr(block, "name", "B")).not.toThrow();
+    expect(block.raw).toBe(
+      '[node name="B" class_name="Foo" type="Node" tooltip="see name=1 for details"]'
+    );
+  });
 });
 
 describe("quote helpers", () => {

@@ -323,6 +323,26 @@ export function setAttrToken(block: SceneBlock, name: string, token: string): vo
     );
   }
 
+  // A heading with the same attribute key twice (never emitted by Godot itself, only possible
+  // via hand-editing or corruption) is ambiguous: setAttrToken would splice into the FIRST
+  // occurrence while parseAttrs (used by getAttr, and by re-parsing this same raw line later)
+  // lets the LAST occurrence win. Writing under that mismatch would silently lose the edit on
+  // the next read, so refuse instead of guessing which occurrence the caller meant. Reading
+  // such a block (parseAttrs/getAttr/round-trip of an untouched heading) is unaffected — this
+  // check only gates writes.
+  const seen = new Set<string>();
+  for (const s of spans) {
+    if (seen.has(s.key)) {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `Cannot edit attribute "${name}": the heading ${JSON.stringify(block.raw)} contains ` +
+          `the attribute "${s.key}" more than once, so it is ambiguous which occurrence is ` +
+          `authoritative. Edit the file by hand.`
+      );
+    }
+    seen.add(s.key);
+  }
+
   // HEADING anchors the closing "]" at the end of the line and `(.*)` is greedy, so the
   // attribute text occupies exactly the characters just before it.
   const closeIndex = block.raw.length - 1;
