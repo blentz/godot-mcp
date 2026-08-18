@@ -15,7 +15,7 @@
  * `build_godot_artifacts` is GODOT-gated, not dotnet-gated, and that exclusion is precisely what
  * let a tool that could never succeed ship. They carry their own additional `hasDotnet` gate.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,7 +25,7 @@ import { validateScript, checkShaders } from "../../src/tools/validate.js";
 import { runProject } from "../../src/tools/run.js";
 import { getClassDoc } from "../../src/tools/docs.js";
 import { buildCsharp, buildGodotArtifacts } from "../../src/tools/build.js";
-import { checkNodeProperty, getScriptInfo } from "../../src/tools/csharp.js";
+import { checkNodeProperty, getScriptInfo, type ScriptInfoReport } from "../../src/tools/csharp.js";
 
 const GODOT = process.env.GODOT_TEST_BINARY ?? "";
 const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
@@ -457,6 +457,236 @@ d("Tier B — validate_node_property and csharp_script_info against a real Godot
       fs.rmSync(root, { recursive: true, force: true });
     },
     30_000
+  );
+});
+
+/**
+ * Task 3: real-binary coverage for csharp_script_info and validate_node_property against an
+ * actual BUILT C# assembly, plus the two gaps the phase exists to close — P24 (an unbuilt
+ * assembly must never look like an empty-but-successful result) and its contrast case (a built
+ * assembly with genuinely zero exports must NOT look like P24 either). The `Widget.cs`,
+ * `project.godot`, and `Fx.csproj` fixture files below are copied verbatim from
+ * task-3-fixture.md, and `Main.tscn` verbatim from task-3-property-expectations.md — both were
+ * measured against the real mono binary before this file was written, so the assertions match
+ * those measured values exactly, not a prediction of what Godot "should" do.
+ *
+ * Gated on `dnet` (both GODOT_TEST_BINARY and `dotnet` present), same as the build-tools block
+ * below. `getScriptInfo` itself refuses a `.cs` script on a non-mono binary with NOT_MONO_BINARY,
+ * so these cases fail loudly rather than silently if GODOT_TEST_BINARY is ever pointed at a
+ * non-.NET build; the task's own instructions guarantee the pinned binary is a mono build.
+ *
+ * The assembly is built ONCE in beforeAll and reused across every case that needs it — cold C#
+ * builds run 30-60s. `Plain.cs` (no fixture-file counterpart; a plain no-export class) lives in
+ * the same project/csproj as `Widget.cs` specifically so the one build covers both, since the
+ * "built assembly, zero exports" contrast case needs a *second* built script, not a second build.
+ * The P24 case is deliberately LAST in this block: it destroys the built assembly
+ * (`.godot/mono` removed) to prove the negative, so everything else that needs the assembly runs
+ * before it.
+ */
+function writeFxProject(root: string): void {
+  fs.writeFileSync(
+    path.join(root, "project.godot"),
+    'config_version=5\n\n[application]\n\nconfig/name="Fx"\n\n[dotnet]\n\nproject/assembly_name="Fx"\n'
+  );
+  fs.writeFileSync(
+    path.join(root, "Fx.csproj"),
+    '<Project Sdk="Godot.NET.Sdk/4.7.0">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n' +
+      "    <EnableDynamicLoading>true</EnableDynamicLoading>\n  </PropertyGroup>\n</Project>\n"
+  );
+  fs.writeFileSync(
+    path.join(root, "Widget.cs"),
+    "using Godot;\n\n" +
+      "public partial class Widget : Node2D\n" +
+      "{\n" +
+      "    [Export] public float Speed { get; set; } = 1.0f;\n" +
+      '    [Export(PropertyHint.Range, "0,10")] public int Count { get; set; } = 3;\n' +
+      "    [Signal] public delegate void BoomEventHandler(int power);\n" +
+      "    public void NotAnExport() { }\n" +
+      "}\n"
+  );
+  // Not part of the measured fixture — a second, export-free class built into the SAME assembly
+  // as Widget.cs, needed for the "built but zero exports" contrast case (item 3).
+  fs.writeFileSync(
+    path.join(root, "Plain.cs"),
+    "using Godot;\n\npublic partial class Plain : Node\n{\n    public void DoNothing() { }\n}\n"
+  );
+  // From task-3-property-expectations.md, verbatim.
+  fs.writeFileSync(
+    path.join(root, "Main.tscn"),
+    '[gd_scene load_steps=2 format=3 uid="uid://bfxmain001"]\n\n' +
+      '[ext_resource type="Script" path="res://Widget.cs" id="1_widget"]\n\n' +
+      '[node name="Main" type="Node2D"]\n' +
+      'script = ExtResource("1_widget")\n\n' +
+      '[node name="Child" type="Sprite2D" parent="."]\n'
+  );
+}
+
+dnet("Tier B — csharp_script_info and validate_node_property against a BUILT C# assembly (Task 3)", () => {
+  let root: string;
+  let widgetBuiltReport: ScriptInfoReport;
+  let plainReport: ScriptInfoReport;
+
+  beforeAll(async () => {
+    root = freshProject("csharp-built");
+    writeFxProject(root);
+    const build = await buildCsharp(root, { timeoutMs: 180_000 });
+    if (!build.ok) {
+      throw new Error(
+        `Task 3 fixture failed to build, cannot run dependent cases: ${JSON.stringify(build.findings)}`
+      );
+    }
+  }, 180_000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it(
+    "csharp_script_info on a built C# script reports its base type and both exports, with the measured type ids and hints",
+    async () => {
+      const report = await getScriptInfo(root, "res://Widget.cs", { binary: GODOT, timeoutMs: 60_000 });
+      widgetBuiltReport = report;
+
+      expect(report.ok).toBe(true);
+      expect(report.assemblyBuilt).toBe(true);
+      expect(report.findings).toEqual([]);
+      // Measured (task-3-fixture.md): a C# script does not change get_class(); the root still
+      // reports as its base type, Node2D, not "Widget".
+      expect(report.baseType).toBe("Node2D");
+
+      const speed = report.properties.find((p) => p.name === "Speed");
+      expect(speed).toMatchObject({ typeId: 3, hint: 0, type: "float" });
+      const count = report.properties.find((p) => p.name === "Count");
+      expect(count).toMatchObject({ typeId: 2, hint: 1, type: "int" });
+
+      // Godot strips the "EventHandler" suffix: the signal is named "Boom", not "BoomEventHandler".
+      expect(report.signals).toContain("Boom");
+      expect(report.signals).not.toContain("BoomEventHandler");
+      // A plain method must not appear as a property.
+      expect(report.properties.some((p) => p.name === "NotAnExport")).toBe(false);
+    },
+    60_000
+  );
+
+  it(
+    "csharp_script_info on a built C# class with NO exports reports ok:true, assemblyBuilt:true, zero properties, NO findings — must stay distinct from ASSEMBLY_NOT_BUILT",
+    async () => {
+      const report = await getScriptInfo(root, "res://Plain.cs", { binary: GODOT, timeoutMs: 60_000 });
+      plainReport = report;
+
+      expect(report.ok).toBe(true);
+      expect(report.assemblyBuilt).toBe(true);
+      expect(report.baseType).toBe("Node");
+      expect(report.properties).toEqual([]);
+      expect(report.findings).toEqual([]);
+    },
+    60_000
+  );
+
+  it(
+    "validate_node_property finds the C#-scripted root's Speed export with source: script",
+    async () => {
+      const report = await checkNodeProperty(root, "res://Main.tscn", ".", "Speed", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(true);
+      expect(report.exists).toBe(true);
+      expect(report.source).toBe("script");
+      expect(report.propertyType).toBe("float");
+      expect(report.effectiveType).toBe("Node2D");
+    },
+    30_000
+  );
+
+  it(
+    "validate_node_property finds visible, INHERITED from CanvasItem (not declared on Node2D itself), with source: class",
+    async () => {
+      const report = await checkNodeProperty(root, "res://Main.tscn", ".", "visible", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(true);
+      expect(report.exists).toBe(true);
+      expect(report.source).toBe("class");
+      expect(report.propertyType).toBe("bool");
+    },
+    30_000
+  );
+
+  it(
+    "validate_node_property on a NONEXISTENT node fails with NODE_NOT_FOUND, and never reports the property as merely absent",
+    async () => {
+      const report = await checkNodeProperty(root, "res://Main.tscn", "NoSuchNode", "position", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(false);
+      const finding = report.findings.find((f) => f.code === "NODE_NOT_FOUND");
+      expect(finding).toBeDefined();
+      // These are DIFFERENT answers — collapsing them sends a caller hunting for a typo in the
+      // wrong name. exists/source must not silently answer "no" as if the node had been found.
+      expect(report.exists).toBe(false);
+      expect(report.source).toBe("none");
+    },
+    30_000
+  );
+
+  it(
+    "validate_node_property suggests the right near-name for a transposition typo and for a case-only miss (lowercase guess vs. PascalCase C# export)",
+    async () => {
+      const positon = await checkNodeProperty(root, "res://Main.tscn", ".", "positon", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+      expect(positon.exists).toBe(false);
+      expect(positon.suggestions).toContain("position");
+
+      // The common C# case: a caller types the lowercase GDScript convention against a PascalCase
+      // C# export.
+      const speedLower = await checkNodeProperty(root, "res://Main.tscn", ".", "speed", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+      expect(speedLower.exists).toBe(false);
+      expect(speedLower.suggestions).toContain("Speed");
+    },
+    30_000
+  );
+
+  it(
+    "P24 — an unbuilt C# assembly reports ok:false, assemblyBuilt:false, ASSEMBLY_NOT_BUILT — contrasted directly against the built cases above, which is the whole reason this phase exists",
+    async () => {
+      const monoDir = path.join(root, ".godot", "mono");
+      expect(fs.existsSync(monoDir)).toBe(true); // sanity: there is a real built assembly to remove
+      fs.rmSync(monoDir, { recursive: true, force: true });
+
+      const report = await getScriptInfo(root, "res://Widget.cs", { binary: GODOT, timeoutMs: 60_000 });
+
+      // Measured (task-3-fixture.md): MCP_INFO_LOADED: true, MCP_INFO_BASE: "" (empty) — load()
+      // itself succeeds; only introspection comes back empty.
+      expect(report.ok).toBe(false);
+      expect(report.assemblyBuilt).toBe(false);
+      const finding = report.findings.find((f) => f.code === "ASSEMBLY_NOT_BUILT");
+      expect(finding).toBeDefined();
+      expect(report.properties).toEqual([]);
+
+      // The contrast this phase exists to prove: this genuinely-unbuilt result must never
+      // collapse into the same shape as either built case captured above — the same script,
+      // Widget.cs, WITH its assembly built (widgetBuiltReport), and a different script, Plain.cs,
+      // built but with genuinely zero exports (plainReport). Both of those are ok:true /
+      // assemblyBuilt:true; this one must be the opposite of both, on both fields.
+      expect(widgetBuiltReport.ok).toBe(true);
+      expect(widgetBuiltReport.assemblyBuilt).toBe(true);
+      expect(plainReport.ok).toBe(true);
+      expect(plainReport.assemblyBuilt).toBe(true);
+      expect(report.ok).not.toBe(widgetBuiltReport.ok);
+      expect(report.assemblyBuilt).not.toBe(plainReport.assemblyBuilt);
+    },
+    60_000
   );
 });
 
