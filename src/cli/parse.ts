@@ -77,27 +77,38 @@ export function parseGodotOutput(stderr: string): Finding[] {
     const scriptErrorMatch = line.match(/^SCRIPT ERROR: (.*)$/);
     const shaderErrorMatch = line.match(/^SHADER ERROR: (.*)$/);
     const engineErrorMatch = line.match(/^ERROR: (.*)$/);
+    // A second, unrelated Godot error shape: `Error: <message>` (note the case — distinct from
+    // `ERROR:` above) with no `at:` continuation line at all. Anchored to line start so it never
+    // matches a line that merely contains the word "Error" elsewhere.
+    const bareErrorMatch = line.match(/^Error: (.*)$/);
 
-    if (scriptErrorMatch || shaderErrorMatch || engineErrorMatch) {
+    if (scriptErrorMatch || shaderErrorMatch || engineErrorMatch || bareErrorMatch) {
       const source: Finding["source"] = scriptErrorMatch
         ? "gdscript"
         : shaderErrorMatch
           ? "shader"
           : "godot";
-      const message = (scriptErrorMatch ?? shaderErrorMatch ?? engineErrorMatch)![1];
+      const message = (scriptErrorMatch ?? shaderErrorMatch ?? engineErrorMatch ?? bareErrorMatch)![1];
 
       let file: string | null = null;
       let atLine: number | null = null;
       const next = lines[i + 1];
-      const atMatch = next?.match(/^\s*at:\s*(?:\(null\)|\S+)?\s*\(([^)]+):(\d+)\)\s*$/);
+      // The location portion before the trailing `:<line>)` is empty in headless shader output
+      // (`at: (null) (:3)`) rather than absent, so it must be allowed to match zero characters.
+      const atMatch = next?.match(/^\s*at:\s*(?:\(null\)|\S+)?\s*\(([^)]*):(\d+)\)\s*$/);
       if (atMatch) {
         const [, atPath, atLineStr] = atMatch;
-        // Only a res:// (user project) path is reported; C++ engine source locations are
-        // discarded — they point at Godot's own source, not the user's project.
         if (atPath.startsWith("res://")) {
+          // A user-project path: report both file and line.
           file = atPath;
           atLine = Number(atLineStr);
+        } else if (atPath === "") {
+          // Headless shader errors omit the res:// path entirely, leaving an empty location
+          // portion — `at: (null) (:3)`. The line number is still the useful half; keep it.
+          atLine = Number(atLineStr);
         }
+        // Else: a non-empty, non-res:// path is Godot's own C++ source location (e.g.
+        // main/main.cpp:4535) — discarded entirely, not reported as the user's file.
       }
 
       findings.push({

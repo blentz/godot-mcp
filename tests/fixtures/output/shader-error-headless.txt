@@ -1,0 +1,4 @@
+SHADER ERROR: Expected ',' or ')' after argument.
+          at: (null) (:3)
+ERROR: Shader compilation failed.
+   at: set_code (servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp:1589)

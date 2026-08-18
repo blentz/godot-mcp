@@ -48,6 +48,44 @@ describe("parseGodotOutput", () => {
   it("returns no findings for clean output", () => {
     expect(parseGodotOutput("Godot Engine v4.7.stable.mono.official - https://godotengine.org\n")).toEqual([]);
   });
+
+  it("keeps the line number for a headless shader error even though the file portion is empty", () => {
+    const findings = parseGodotOutput(fx("shader-error-headless.txt"));
+    const shader = findings.find((f) => f.source === "shader")!;
+    expect(shader).toMatchObject({ file: null, line: 3 });
+    expect(shader.message).toContain("Expected ',' or ')' after argument");
+  });
+
+  it("recognises the 'Error:' (no ERROR: prefix, no at: continuation) format", () => {
+    const findings = parseGodotOutput(fx("godot-cannot-run.txt"));
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ severity: "error", source: "godot", file: null, line: null });
+    expect(findings[0].message).toContain("Can't run project: no main scene defined in the project");
+  });
+});
+
+describe("fixture regression guard", () => {
+  const fixtureDir = path.join(import.meta.dirname, "../fixtures/output");
+  const names = fs.readdirSync(fixtureDir).filter((n) => /error|fail/i.test(n));
+
+  it("covers at least the fixtures this guard depends on", () => {
+    expect(names.length).toBeGreaterThan(0);
+  });
+
+  for (const name of names) {
+    it(`"${name}" — a failure fixture must parse to at least one finding`, () => {
+      const text = fx(name);
+      if (name.startsWith("msbuild-")) {
+        expect(parseMsbuildDiagnostics(text).length).toBeGreaterThan(0);
+      } else if (name.startsWith("dotnet-test-")) {
+        const r = parseDotnetTestOutput(text);
+        expect(r).not.toBeNull();
+        expect(r!.failures.length).toBeGreaterThan(0);
+      } else {
+        expect(parseGodotOutput(text).length).toBeGreaterThan(0);
+      }
+    });
+  }
 });
 
 describe("parseMsbuildDiagnostics", () => {
