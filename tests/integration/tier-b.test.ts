@@ -19,11 +19,13 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { validateScript, checkShaders } from "../../src/tools/validate.js";
 import { runProject } from "../../src/tools/run.js";
 import { getClassDoc } from "../../src/tools/docs.js";
 import { buildCsharp, buildGodotArtifacts } from "../../src/tools/build.js";
+import { checkNodeProperty, getScriptInfo } from "../../src/tools/csharp.js";
 
 const GODOT = process.env.GODOT_TEST_BINARY ?? "";
 const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
@@ -278,6 +280,183 @@ d("Tier B against a real Godot binary", () => {
       fs.rmSync(cacheRoot, { recursive: true, force: true });
     },
     180_000
+  );
+});
+
+/**
+ * Task 2 review round 1: every finding in that review was found by running property_check.gd (and
+ * script_info.gd) against a real Godot binary — none was caught by the parser-level fixture tests
+ * in tests/tools/csharp.test.ts, which fixture the helper's stderr rather than executing it. These
+ * cases close that gap by actually running the fixed helpers.
+ */
+function writeWidgetProject(root: string): void {
+  writeProjectGodot(root);
+  // `class_name Widget` gives the script its own type-0 PROPERTY_USAGE_CATEGORY header (the
+  // original P23 case) alongside a real typed export and a real untyped ("loose") var — the
+  // review's Major #2 case (usage PROPERTY_USAGE_SCRIPT_VARIABLE | PROPERTY_USAGE_NIL_IS_VARIANT,
+  // also type 0, which `type == 0` alone could not distinguish from the header).
+  fs.writeFileSync(
+    path.join(root, "Widget.gd"),
+    "extends Node2D\nclass_name Widget\n\n@export var tick_hz: float = 5.0\nvar loose_var\n"
+  );
+  fs.writeFileSync(
+    path.join(root, "Main.tscn"),
+    '[gd_scene load_steps=2 format=3]\n\n[ext_resource type="Script" path="res://Widget.gd" id="1"]\n\n' +
+      '[node name="Root" type="Node2D"]\nscript = ExtResource("1")\n'
+  );
+}
+
+d("Tier B — validate_node_property and csharp_script_info against a real Godot binary", () => {
+  it(
+    "CRITICAL regression: a ClassDB group header (Transform) on a Node2D is not a real property",
+    async () => {
+      const root = freshProject("prop-check-group-header");
+      writeWidgetProject(root);
+
+      // "Transform" is a PROPERTY_USAGE_GROUP (64) header Node2D's property list carries, not a
+      // settable property — the same defect class as the type-0 script category header, just on
+      // the ClassDB half of the two-source lookup. Before the usage-flag fix this answered
+      // ok:true, exists:true, source:"class", propertyType:"Nil".
+      const report = await checkNodeProperty(root, "res://Main.tscn", ".", "Transform", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(true);
+      expect(report.exists).toBe(false);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "the same group-header rejection holds for Visibility, and both distinct from a genuine property",
+    async () => {
+      const root = freshProject("prop-check-group-header-2");
+      writeWidgetProject(root);
+
+      const visibility = await checkNodeProperty(root, "res://Main.tscn", ".", "Visibility", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+      expect(visibility.exists).toBe(false);
+
+      const real = await checkNodeProperty(root, "res://Main.tscn", ".", "position", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+      expect(real.exists).toBe(true);
+      expect(real.source).toBe("class");
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "MAJOR #2 regression: an untyped script var (loose_var) is reported as a real property, not absent",
+    async () => {
+      const root = freshProject("prop-check-loose-var");
+      writeWidgetProject(root);
+
+      // Before the usage-flag fix, `type == 0` discarded this alongside the header — a genuine,
+      // settable Variant-typed member reported ok:true, exists:false.
+      const report = await checkNodeProperty(root, "res://Main.tscn", ".", "loose_var", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(true);
+      expect(report.exists).toBe(true);
+      expect(report.source).toBe("script");
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "Task 1 regression: csharp_script_info also reports the untyped loose_var, not just the typed export",
+    async () => {
+      const root = freshProject("script-info-loose-var");
+      writeWidgetProject(root);
+
+      const report = await getScriptInfo(root, "res://Widget.gd", { binary: GODOT, timeoutMs: 30_000 });
+
+      expect(report.ok).toBe(true);
+      expect(report.properties.some((p) => p.name === "tick_hz")).toBe(true);
+      expect(report.properties.some((p) => p.name === "loose_var")).toBe(true);
+      // The class_name header itself must still not appear as a property.
+      expect(report.properties.some((p) => p.name === "Widget")).toBe(false);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "MINOR #4: the instantiated scene root is freed, leaving no RID/ObjectDB leak warning on stderr",
+    async () => {
+      const root = freshProject("prop-check-no-leak");
+      writeWidgetProject(root);
+
+      // Verified before this fix existed: every invocation of the unfixed helper printed
+      // "WARNING: 1 RID of type "CanvasItem" was leaked." and an ObjectDB warning to stderr.
+      // checkNodeProperty's own report discards raw stderr in favor of parsed findings, so this
+      // spawns property_check.gd the same way checkNodeProperty does, only to inspect the raw
+      // stream directly.
+      const scriptPath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "..",
+        "..",
+        "scripts",
+        "runtime",
+        "property_check.gd"
+      );
+      const run = spawnSync(GODOT, ["--headless", "--path", root, "--script", scriptPath], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          MCP_SCENE: "res://Main.tscn",
+          MCP_NODE: ".",
+          MCP_PROP: "position",
+        },
+        timeout: 30_000,
+      });
+
+      expect(run.stderr).toMatch(/MCP_CHECK_DONE: 1/);
+      expect(run.stderr).not.toMatch(/leaked/i);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "MINOR #6: a near-typo of a ClassDB group header (Transform) no longer suggests the header itself",
+    async () => {
+      const root = freshProject("prop-check-header-suggestion");
+      writeProjectGodot(root);
+      fs.writeFileSync(path.join(root, "Main.tscn"), '[gd_scene format=3]\n\n[node name="Root" type="Node2D"]\n');
+
+      // Verified before this fix existed: querying "Trnsform" (a transposition typo of the
+      // PROPERTY_USAGE_GROUP header "Transform") suggested BOTH "Transform" (the header — wrong,
+      // Minor #6) and "transform" (the real Node2D property) — the unfiltered ClassDB name pool
+      // scored the header just as eligible as the genuine property it collides with case-only.
+      const report = await checkNodeProperty(root, "res://Main.tscn", ".", "Trnsform", {
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.exists).toBe(false);
+      expect(report.suggestions).toContain("transform"); // the real property: still suggested
+      expect(report.suggestions).not.toContain("Transform"); // the group header: must not be
+      expect(new Set(report.suggestions).size).toBe(report.suggestions.length); // no duplicates
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
   );
 });
 

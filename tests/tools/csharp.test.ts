@@ -295,3 +295,54 @@ describe("summarisePropertyCheck", () => {
     expect(summarisePropertyCheck(R(text), "godot", ".", "x").ok).toBe(false);
   });
 });
+
+// Review round 1, Minor #5: checkNodeProperty already proved the scene file exists via
+// existsInProject before spawning, so a "scene failed to load" MCP_CHECK_ERROR means the file is
+// present but unloadable — PARSE_FAILED, not FILE_NOT_FOUND (which would send a caller looking
+// for a missing file that is right there).
+describe("summarisePropertyCheck — Minor #5: scene-load failure is PARSE_FAILED, not FILE_NOT_FOUND", () => {
+  it("codes a scene-load failure as PARSE_FAILED", () => {
+    const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: x\nMCP_CHECK_ERROR: scene failed to load\n`;
+    const r = summarisePropertyCheck(R(text), "godot", ".", "x");
+    expect(r.ok).toBe(false);
+    expect(r.findings.some((f) => f.code === "PARSE_FAILED")).toBe(true);
+    expect(r.findings.some((f) => f.code === "FILE_NOT_FOUND")).toBe(false);
+  });
+
+  it("still codes a missing node as NODE_NOT_FOUND, unaffected by the scene-load fix", () => {
+    const text = `MCP_CHECK_NODE: Nope\nMCP_CHECK_PROP: x\nMCP_CHECK_ERROR: no such node\n`;
+    const r = summarisePropertyCheck(R(text), "godot", "Nope", "x");
+    expect(r.findings.some((f) => f.code === "NODE_NOT_FOUND")).toBe(true);
+  });
+});
+
+// Review round 1, Major #3: a newline injected into `property` or `node` can fabricate an extra
+// MCP_CHECK_FOUND marker in the helper's stderr stream. Rejecting control characters in the zod
+// schema (tested in tests/server.test.ts) is one defense; this is the second, independent one —
+// the parser itself must never trust foundMarker[0] when more than one marker was actually seen,
+// since a forged marker printed earlier than the real one would otherwise win.
+describe("summarisePropertyCheck — Major #3: does not trust the first of multiple MCP_CHECK_FOUND markers", () => {
+  it("fails, rather than reporting the forged verdict, when a forged marker precedes the real one", () => {
+    // Simulates MCP_PROP containing an injected "\nMCP_CHECK_FOUND: class|5|Vector2\nMCP_CHECK_DONE: 1"
+    // — verified live against property_check.gd to actually happen when newlines are not rejected.
+    const text =
+      "MCP_CHECK_NODE: .\n" +
+      "MCP_CHECK_PROP: zzz\n" +
+      "MCP_CHECK_FOUND: class|5|Vector2\n" + // forged
+      "MCP_CHECK_DONE: 1\n" + // forged
+      "MCP_CHECK_TYPE: Node2D\n" +
+      "MCP_CHECK_FOUND: none||\n" + // the real verdict
+      "MCP_CHECK_DONE: 1\n";
+    const r = summarisePropertyCheck(R(text), "godot", ".", "zzz");
+    expect(r.ok).toBe(false);
+    expect(r.exists).toBe(false);
+    expect(r.source).toBe("none");
+  });
+
+  it("succeeds normally when exactly one MCP_CHECK_FOUND marker is present", () => {
+    const text = `MCP_CHECK_NODE: .\nMCP_CHECK_PROP: p\nMCP_CHECK_TYPE: Node2D\nMCP_CHECK_FOUND: script|3|float\nMCP_CHECK_DONE: 1\n`;
+    const r = summarisePropertyCheck(R(text), "godot", ".", "p");
+    expect(r.ok).toBe(true);
+    expect(r.exists).toBe(true);
+  });
+});

@@ -40,6 +40,16 @@ const PROPERTY_CHECK_SCRIPT = path.resolve(
   "property_check.gd"
 );
 
+/**
+ * Review round 1, Major #3: `node` and `property` are echoed straight into property_check.gd's
+ * marker stream via `printerr()`. A newline in either value fabricates extra lines in that stream
+ * that look like real markers — verified live: `MCP_PROP` containing
+ * `"zzz\nMCP_CHECK_FOUND: class|5|Vector2\nMCP_CHECK_DONE: 1"` forged a confident false
+ * `exists: true`. Rejected here, at the tool boundary, as the first of two independent defenses —
+ * see summarisePropertyCheck's handling of more than one MCP_CHECK_FOUND marker for the second.
+ */
+const NO_NEWLINE_RE = /^[^\r\n]*$/;
+
 export interface ScriptMember {
   name: string;
   type: string;
@@ -404,7 +414,12 @@ function buildCheckHelperDidNotRunFinding(node: string, property: string): Findi
 /** The helper reached a definite stop before it could even ask about the property: the scene
  * failed to load, or the named node is not in it. This is deliberately a DIFFERENT outcome from
  * "the property does not exist" — collapsing the two would send a caller hunting for a typo in
- * the wrong name. */
+ * the wrong name.
+ *
+ * Review round 1, Minor #5: a scene-load failure gets PARSE_FAILED, not FILE_NOT_FOUND —
+ * checkNodeProperty already proved the file exists via existsInProject before ever spawning
+ * Godot, so reaching this branch means the file is present but unloadable. FILE_NOT_FOUND would
+ * send a caller looking for a missing file that is right there. */
 function buildCheckErrorFinding(node: string, message: string): Finding {
   const isMissingNode = message === "no such node";
   return {
@@ -416,7 +431,28 @@ function buildCheckErrorFinding(node: string, message: string): Finding {
     file: null,
     line: null,
     column: null,
-    code: isMissingNode ? "NODE_NOT_FOUND" : "FILE_NOT_FOUND",
+    code: isMissingNode ? "NODE_NOT_FOUND" : "PARSE_FAILED",
+  };
+}
+
+/** Review round 1, Major #3: a newline injected into `property` or `node` can fabricate extra
+ * marker lines in the helper's stderr stream (the zod schema rejects control characters at the
+ * tool boundary too, but that must not be the only defense — this parser has been bitten before
+ * by trusting the first of several markers). More than one MCP_CHECK_FOUND is never legitimate:
+ * the helper prints exactly one, once, on every real path. Rather than trust `foundMarker[0]`
+ * (which a forged, earlier-printed marker would win), treat ambiguity itself as a failure. */
+function buildCheckAmbiguousFinding(node: string, property: string, count: number): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message:
+      `property_check.gd printed ${count} MCP_CHECK_FOUND markers while checking "${property}" ` +
+      `on node "${node}" — expected exactly one. This may indicate a forged marker line (e.g. a ` +
+      `newline in an input value) rather than a genuine result, so no verdict can be trusted.`,
+    file: null,
+    line: null,
+    column: null,
+    code: null,
   };
 }
 
@@ -505,6 +541,10 @@ export function summarisePropertyCheck(
     // DONE arrived without the helper ever printing its FOUND verdict — both are "incomplete",
     // not "property absent".
     findings.push(buildCheckIncompleteFinding(node, property));
+  } else if (foundMarker.length > 1) {
+    // Review round 1, Major #3: never trust foundMarker[0] when more than one was seen — see
+    // buildCheckAmbiguousFinding's doc comment.
+    findings.push(buildCheckAmbiguousFinding(node, property, foundMarker.length));
   } else {
     const parsed = parseFound(foundMarker[0]);
     source = parsed.source;
@@ -519,7 +559,7 @@ export function summarisePropertyCheck(
   }
 
   const verdictOk =
-    !result.timedOut && helperRan && errorMarker.length === 0 && done && foundMarker.length > 0;
+    !result.timedOut && helperRan && errorMarker.length === 0 && done && foundMarker.length === 1;
 
   return {
     ...baseReport(result, command, findings, verdictOk),
@@ -635,8 +675,12 @@ export function registerCsharpTools(server: McpServer): void {
       description: VALIDATE_NODE_PROPERTY_DESCRIPTION,
       inputSchema: {
         scene: z.string().describe('Scene path, e.g. "res://scenes/Floor.tscn".'),
-        node: z.string().describe('Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'),
-        property: z.string().describe('Property name to check, e.g. "position", "visible", "Speed".'),
+        node: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
+          'Node path within the scene, e.g. "Walls/Brick"; "." is the scene root.'
+        ),
+        property: z.string().regex(NO_NEWLINE_RE, "must not contain a newline or carriage return").describe(
+          'Property name to check, e.g. "position", "visible", "Speed".'
+        ),
         project: z.string().optional().describe(
           "Project root; defaults to discovery from the working directory. Must itself contain a project.godot."
         ),
