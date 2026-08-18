@@ -374,35 +374,49 @@ export function makeBlock(args: { type: string | null; attrs?: Record<string, st
   return { raw: null, type: args.type, attrs: args.attrs ?? {}, items: [] };
 }
 
+export interface SetEntryOptions {
+  /** Separator for a newly-created entry. Defaults to the first existing entry's separator, or " = ". */
+  sep?: string;
+  /**
+   * Where a newly-created entry lands, relative to a trailing run of whitespace-only raw lines
+   * at the end of `items`.
+   *
+   * - `"before-trailing-blank"` (default): scan back over that run and insert ahead of it. This
+   *   is what every `.tscn` node wants — a blank line separates one block from the next, and a
+   *   new property must land before that separator, never after it, regardless of whether the
+   *   block already had any entries. Comment lines are left in place — they plausibly describe
+   *   the entry they currently follow, so relocating them (or treating them as part of the run)
+   *   would be wrong.
+   * - `"at-end"` appends at the very end of `items`, after any trailing lines already there. This
+   *   is what project.godot wants: Godot writes a blank line between a section heading and its
+   *   first key, and that blank belongs to the section's own layout, not to a separator, so it
+   *   must stay right where it is — before the first entry — once that entry is appended.
+   *
+   * The caller decides which policy applies; it is never inferred from whether the block already
+   * has entries.
+   */
+  insert?: "before-trailing-blank" | "at-end";
+}
+
 /**
  * Update an existing entry's value in place (its separator is left untouched regardless of
- * `sep`), or append a new one. A new entry's separator is `sep` if given, otherwise the first
- * existing entry's separator (so a project.godot-style block stays "=" and a .tscn-style block
- * stays " = "), otherwise " = ".
+ * `opts.sep`), or append a new one. A new entry's separator is `opts.sep` if given, otherwise the
+ * first existing entry's separator (so a project.godot-style block stays "=" and a .tscn-style
+ * block stays " = "), otherwise " = ". Placement of a new entry is controlled by `opts.insert`
+ * (see `SetEntryOptions`).
  */
-export function setEntry(block: SceneBlock, key: string, value: string, sep?: string): void {
+export function setEntry(block: SceneBlock, key: string, value: string, opts?: SetEntryOptions): void {
   const existing = block.items.find((i): i is EntryItem => isEntry(i) && i.key === key);
   if (existing) {
     existing.value = value;
     return;
   }
   const firstEntry = block.items.find(isEntry);
-  const chosenSep = sep ?? firstEntry?.sep ?? " = ";
+  const chosenSep = opts?.sep ?? firstEntry?.sep ?? " = ";
+  const insert = opts?.insert ?? "before-trailing-blank";
 
-  // If the block already has entries, the end of `items` may hold a run of whitespace-only raw
-  // lines that separate this block from the next one in the file. If we simply pushed the new
-  // entry, it would land after that separator instead of before it, eroding the file's layout
-  // on every append. Find where that run starts and insert the new entry there, ahead of it.
-  // Comment lines are left in place — they plausibly describe the entry they currently follow,
-  // so relocating them (or treating them as part of the run) would be wrong.
-  //
-  // When the block has NO entries yet, this scan is skipped entirely and the new entry is
-  // appended at the very end of `items` (after any lines already there). In project.godot, for
-  // example, Godot writes a blank line between a section heading and its first key — that blank
-  // belongs to the section's own layout, not to a separator, so it must stay right where it is,
-  // before the first entry, once that entry is appended.
   let insertAt = block.items.length;
-  if (firstEntry) {
+  if (insert === "before-trailing-blank") {
     while (insertAt > 0) {
       const prev = block.items[insertAt - 1];
       if (prev.kind === "raw" && /^\s*$/.test(prev.text)) insertAt--;

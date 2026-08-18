@@ -73,34 +73,21 @@ function expectNoUnexplainedLoss(before: string, after: string, allowedToVanish:
  * between them. A heading following another heading with no body between them is untouched by
  * this rule, since that is legitimate Godot layout, not the defect this gate exists to catch.
  *
- * `expectedGaps`, a second and much narrower exception: pass the exact raw text of a heading
- * that is KNOWN and ALREADY ACCEPTED to directly follow an entry with no blank line, so a
- * violation there is not reported. There is exactly one real reason to use this, found while
- * wiring this check into the "setting a property on every node" test below: `setEntry`
- * deliberately does NOT scan back over trailing blank lines when the block it is appending to
- * had ZERO entries before the call (see the comment on `setEntry` in model.ts, and the pinned
- * unit test `"leaves block.trailing untouched when the block has no entries yet"` in
- * model.test.ts, whose own expected output — `config/name="Pyro3"\n[display]` — is this exact
- * shape). That choice exists to keep a project.godot section's own heading-to-first-entry
- * blank line in place when the section's first key is added; it is a genuine, deliberate,
- * already-tested design trade-off from prior work, not an oversight this task should silently
- * "fix" by changing `setEntry`. It does mean that appending the FIRST-EVER entry to a `.tscn`
- * node that currently has zero properties can, if another node immediately follows it in the
- * file, land that entry touching the next heading with no blank line — which is real, and
- * which I would otherwise be reporting here as a defect, except a previous phase already
- * decided (and pinned with a test) that the alternative behavior is what's wanted for
- * project.godot. Rather than silently narrowing this whole check to dodge that one case, every
- * caller must name exactly which pre-mutation-entryless block's following heading it is
- * choosing to exempt, and why — see the property-set test below for the one place this is used.
+ * No exemptions: `setEntry` no longer infers placement from whether the block already had
+ * entries — the caller now names the policy explicitly via `opts.insert` (see model.ts). The
+ * `.tscn` default, `"before-trailing-blank"`, scans back over trailing blank lines regardless of
+ * whether the block had zero entries beforehand, so the append-touches-next-heading blemish this
+ * check used to have to exempt by name cannot occur for any `.tscn` caller any more. Every
+ * caller in this gate uses that default (none passes `insert: "at-end"`), so this check now
+ * asserts block separation with zero exceptions.
  */
-function expectBlockSeparationIntact(output: string, expectedGaps: string[] = []): void {
+function expectBlockSeparationIntact(output: string): void {
   const HEADING_LINE = /^\[[a-z_]+(?:\s.*)?\]$/;
   const ENTRY_LINE = /^[A-Za-z0-9_][A-Za-z0-9_/.:]*\s*=/;
   const lines = output.split("\n");
   const violations: string[] = [];
   for (let i = 1; i < lines.length; i++) {
     if (HEADING_LINE.test(lines[i]) && ENTRY_LINE.test(lines[i - 1])) {
-      if (expectedGaps.includes(lines[i])) continue;
       violations.push(`line ${i}: ${JSON.stringify(lines[i - 1])} directly precedes ${JSON.stringify(lines[i])}`);
     }
   }
@@ -267,16 +254,6 @@ describe("mutate gate: every fixture survives every mutation", () => {
         expect(blocks.every((b) => b.type !== "node")).toBe(true);
         return;
       }
-      // Capture, BEFORE mutating, the heading of whatever block immediately follows any node
-      // that currently has zero entries. setEntry deliberately does not scan back over
-      // trailing blanks for such a block (see the comment on expectBlockSeparationIntact
-      // above), so appending its first-ever entry can legitimately leave it touching the next
-      // heading with no blank line — a known, already-accepted design trade-off (pinned by a
-      // model.test.ts unit test), not the append-after-separator defect this gate targets.
-      const expectedGaps = tree
-        .filter((node) => entriesOf(blocks[node.blockIndex]).length === 0)
-        .map((node) => blocks[node.blockIndex + 1]?.raw)
-        .filter((raw): raw is string => raw !== null && raw !== undefined);
       let applied = 0;
       for (const node of tree) {
         setEntry(blocks[node.blockIndex], "mcp_probe", "1");
@@ -285,7 +262,7 @@ describe("mutate gate: every fixture survives every mutation", () => {
       expect(applied).toBeGreaterThan(0);
       const out = serializeSceneFile(blocks);
       expectStableOutput(out);
-      expectBlockSeparationIntact(out, expectedGaps);
+      expectBlockSeparationIntact(out);
       expectNoUnexplainedLoss(original, out, []);
       // Every node gained exactly one line, and nothing else changed.
       const { added } = lineDelta(original, out);
@@ -437,9 +414,11 @@ describe("mutate gate: non-.tscn corpus fixtures", () => {
     it(`${name}: appending a property to every block that already has one keeps output stable`, () => {
       const blocks = parseSceneFile(original);
       // Mirrors the precondition under which the Phase 0+1 append-after-separator defect
-      // fires: setEntry's insertion scan-back only runs when the block already has at least
-      // one entry (see the comment on setEntry in model.ts) — a block with zero entries has
-      // nothing to append after in the first place.
+      // fires: a block needs an existing entry (and thus a following separator) for that
+      // defect to have anywhere to bite. setEntry's default "before-trailing-blank" policy
+      // (used here, same as every .tscn caller) now scans back regardless of entry count, but
+      // this test still restricts itself to blocks with at least one entry, since that is the
+      // shape the historical defect actually occurred on.
       const eligible = blocks.filter((b) => entriesOf(b).length > 0);
       let applied = 0;
       for (const block of eligible) {

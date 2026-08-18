@@ -293,7 +293,7 @@ describe("setEntry separator inference", () => {
   it("updating an existing entry preserves its original separator even if a sep is passed", () => {
     const blocks = parseSceneFile("[application]\nconfig_version=5\n");
     const app = blocks.find((b) => b.type === "application")!;
-    setEntry(app, "config_version", "6", " = ");
+    setEntry(app, "config_version", "6", { sep: " = " });
     expect(entriesOf(app).find((e) => e.key === "config_version")?.sep).toBe("=");
     expect(getEntry(app, "config_version")).toBe("6");
   });
@@ -310,15 +310,16 @@ describe("setEntry append layout preservation", () => {
     );
   });
 
-  it("leaves block.trailing untouched when the block has no entries yet (heading-to-first-entry blank stays put)", () => {
-    // Unlike the last-entry case, a block with no entries has no separator to protect: its
-    // `trailing` lines sit between the heading and the first entry (e.g. the blank line Godot
-    // writes after a project.godot section heading), which is exactly where they belong once
-    // the first entry is appended.
+  it("insert:'at-end' keeps a heading-to-first-entry blank line in place, as project.godot requires", () => {
+    // A project.godot section's blank line between its heading and its first key belongs to the
+    // section's own layout, not to a separator — the CALLER opts into that placement explicitly
+    // via insert:"at-end" (see setEntry's project.godot caller in project-config.ts). This is no
+    // longer inferred from the block having zero entries; see the "before-trailing-blank" policy
+    // test above for the (now fixed) counterpart on a .tscn node with no properties yet.
     const text = "[application]\n\n[display]\n";
     const blocks = parseSceneFile(text);
     const app = blocks.find((b) => b.type === "application")!;
-    setEntry(app, "config/name", '"Pyro3"', "=");
+    setEntry(app, "config/name", '"Pyro3"', { sep: "=", insert: "at-end" });
     expect(serializeSceneFile(blocks)).toBe('[application]\n\nconfig/name="Pyro3"\n[display]\n');
   });
 
@@ -346,6 +347,35 @@ describe("setEntry append layout preservation", () => {
     const a = blocks.find((b) => getAttr(b, "name") === "A")!;
     setEntry(a, "key", "2");
     expect(serializeSceneFile(blocks)).toBe('[node name="A" type="Node"]\nkey = 2\n\n[node name="B" type="Node"]\n');
+  });
+});
+
+describe("setEntry insert policy", () => {
+  it("insert:'before-trailing-blank' keeps the block separator last, even on a block with no entries", () => {
+    // NOTE: the brief's draft of this test indexed blocks[1] ("B"); that block has no separator
+    // of its own to protect (it is the last block in the file). blocks[0] ("A") is the block
+    // with zero entries immediately followed by another heading, which is the scenario this
+    // policy exists for — and the only index whose output matches the expected string below
+    // (verified empirically before making this correction).
+    const text = `[node name="A" type="Node"]\n\n[node name="B" type="Node" parent="."]\n`;
+    const blocks = parseSceneFile(text);
+    setEntry(blocks[0], "x", "1", { insert: "before-trailing-blank" });
+    expect(serializeSceneFile(blocks)).toBe(
+      `[node name="A" type="Node"]\nx = 1\n\n[node name="B" type="Node" parent="."]\n`
+    );
+  });
+
+  it("insert:'at-end' keeps a heading-to-first-key blank line, as project.godot requires", () => {
+    const text = `[display]\n\n[input]\n`;
+    const blocks = parseSceneFile(text);
+    setEntry(blocks[0], "window/size/viewport_width", "640", { sep: "=", insert: "at-end" });
+    expect(serializeSceneFile(blocks)).toBe(`[display]\n\nwindow/size/viewport_width=640\n[input]\n`);
+  });
+
+  it("defaults to before-trailing-blank when no policy is given", () => {
+    const blocks = parseSceneFile(`[node name="A" type="Node"]\nx = 1\n\n`);
+    setEntry(blocks[0], "y", "2");
+    expect(serializeSceneFile(blocks)).toBe(`[node name="A" type="Node"]\nx = 1\ny = 2\n\n`);
   });
 });
 

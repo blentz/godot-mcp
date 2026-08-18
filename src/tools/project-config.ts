@@ -69,6 +69,24 @@ function findOrCreateSection(blocks: SceneBlock[], section: string | null): Scen
   return block;
 }
 
+/**
+ * Placement policy for a new key in a project.godot section, decided explicitly here rather
+ * than inferred by `setEntry` (which no longer infers anything from block shape — see its
+ * `SetEntryOptions` doc in model.ts).
+ *
+ * A section's very first key must land AFTER Godot's heading-to-first-key blank line, so that
+ * blank stays where Godot put it (`insert: "at-end"`, since nothing has been appended yet, the
+ * end of `items` IS right after that blank). Every subsequent key must land BEFORE the block's
+ * own trailing separator — the blank line ending the section, ahead of the next heading — same
+ * as every `.tscn` caller (`insert: "before-trailing-blank"`, the default). Pinned by
+ * project-config.test.ts: "writes the exact bytes Godot would for a brand-new section's first
+ * key (regression)" for the empty case, and "keeps a blank line before the next [section]
+ * heading when adding a setting (regression)" for the non-empty case.
+ */
+function projectGodotInsertPolicy(block: SceneBlock): "before-trailing-blank" | "at-end" {
+  return entriesOf(block).length === 0 ? "at-end" : "before-trailing-blank";
+}
+
 async function writeProjectBlocks(
   projectRoot: string,
   blocks: SceneBlock[],
@@ -87,7 +105,7 @@ export async function setProjectSetting(
   const { section, entryKey } = splitSetting(key);
   const block = findOrCreateSection(blocks, section);
   if (value === null) removeEntry(block, entryKey);
-  else setEntry(block, entryKey, value, entriesOf(block)[0]?.sep ?? "=");
+  else setEntry(block, entryKey, value, { sep: entriesOf(block)[0]?.sep ?? "=", insert: projectGodotInsertPolicy(block) });
   return writeProjectBlocks(projectRoot, blocks, dryRun);
 }
 
@@ -115,7 +133,11 @@ export async function setAutoload(
   const blocks = await readProjectBlocks(projectRoot);
   const section = findOrCreateSection(blocks, "autoload");
   if (scriptPath === null) removeEntry(section, name);
-  else setEntry(section, name, quote(`${singleton ? "*" : ""}${scriptPath}`), entriesOf(section)[0]?.sep ?? "=");
+  else
+    setEntry(section, name, quote(`${singleton ? "*" : ""}${scriptPath}`), {
+      sep: entriesOf(section)[0]?.sep ?? "=",
+      insert: projectGodotInsertPolicy(section),
+    });
   return writeProjectBlocks(projectRoot, blocks, dryRun);
 }
 
