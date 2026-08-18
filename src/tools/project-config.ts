@@ -84,7 +84,7 @@ export async function setProjectSetting(
   const { section, entryKey } = splitSetting(key);
   const block = findOrCreateSection(blocks, section);
   if (value === null) removeEntry(block, entryKey);
-  else setEntry(block, entryKey, value);
+  else setEntry(block, entryKey, value, block.entries[0]?.sep ?? "=");
   return writeProjectBlocks(projectRoot, blocks, dryRun);
 }
 
@@ -112,7 +112,7 @@ export async function setAutoload(
   const blocks = await readProjectBlocks(projectRoot);
   const section = findOrCreateSection(blocks, "autoload");
   if (scriptPath === null) removeEntry(section, name);
-  else setEntry(section, name, quote(`${singleton ? "*" : ""}${scriptPath}`));
+  else setEntry(section, name, quote(`${singleton ? "*" : ""}${scriptPath}`), section.entries[0]?.sep ?? "=");
   return writeProjectBlocks(projectRoot, blocks, dryRun);
 }
 
@@ -145,7 +145,8 @@ export function registerProjectConfigTools(server: McpServer): void {
     {
       description:
         'Set or remove one project setting. `value` is a raw literal as stored in project.godot — ' +
-        '"640", "\\"Pyro3\\"". Omit `value` to remove the setting. Creates the section if needed.',
+        '"640", "\\"Pyro3\\"". Omit `value` to remove the setting. Creates the section if needed. ' +
+        "Removing a key that does not exist succeeds without changing the file.",
       inputSchema: {
         key: z.string().describe('e.g. "display/window/size/viewport_width".'),
         value: z.string().optional(),
@@ -201,7 +202,9 @@ export function registerProjectConfigTools(server: McpServer): void {
   server.registerTool(
     "remove_autoload",
     {
-      description: "Remove an autoload registration.",
+      description:
+        "Remove an autoload registration. Removing a name that is not registered succeeds without " +
+        "changing the file.",
       inputSchema: {
         name: z.string(),
         project: z.string().optional(),

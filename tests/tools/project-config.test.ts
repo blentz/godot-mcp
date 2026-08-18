@@ -64,6 +64,25 @@ describe("setProjectSetting", () => {
     expect((await getProjectSettings(root))["display/window/size/viewport_width"]).toBe("640");
   });
 
+  it("writes a brand-new section with project.godot-style separators (no spaces)", async () => {
+    await setProjectSetting(root, "display/window/size/viewport_width", "640", false);
+    const lines = fs.readFileSync(path.join(root, "project.godot"), "utf8").split("\n");
+    expect(lines).toContain("window/size/viewport_width=640");
+  });
+
+  it("keeps '=' when adding a key to a section that already uses '='", async () => {
+    await setProjectSetting(root, "application/config/version", '"1.0"', false);
+    const lines = fs.readFileSync(path.join(root, "project.godot"), "utf8").split("\n");
+    expect(lines).toContain('config/version="1.0"');
+  });
+
+  it("updating an existing entry does not change its separator", async () => {
+    await setProjectSetting(root, "application/config/name", '"Renamed"', false);
+    const lines = fs.readFileSync(path.join(root, "project.godot"), "utf8").split("\n");
+    expect(lines).toContain('config/name="Renamed"');
+    expect(lines).not.toContain('config/name = "Renamed"');
+  });
+
   it("honours dry_run", async () => {
     const result = await setProjectSetting(root, "application/config/name", '"X"', true);
     expect(result.written).toBe(false);
@@ -88,6 +107,24 @@ describe("autoloads", () => {
   it("removes an autoload when path is null", async () => {
     await setAutoload(root, "Settings", null, false);
     expect((await listAutoloads(root)).map((a) => a.name)).toEqual(["GameState"]);
+  });
+
+  it("writes a brand-new [autoload] section with project.godot-style separators (no spaces)", async () => {
+    const NO_AUTOLOAD = `config_version=5
+
+[application]
+
+config/name="Pyro3"
+`;
+    const bareRoot = fs.mkdtempSync(path.join(os.tmpdir(), "godot-mcp-cfg-bare-"));
+    try {
+      fs.writeFileSync(path.join(bareRoot, "project.godot"), NO_AUTOLOAD);
+      await setAutoload(bareRoot, "Audio", "res://autoload/Audio.cs", false);
+      const lines = fs.readFileSync(path.join(bareRoot, "project.godot"), "utf8").split("\n");
+      expect(lines).toContain('Audio="*res://autoload/Audio.cs"');
+    } finally {
+      fs.rmSync(bareRoot, { recursive: true, force: true });
+    }
   });
 });
 
