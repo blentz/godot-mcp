@@ -26,6 +26,7 @@ import { runProject } from "../../src/tools/run.js";
 import { getClassDoc } from "../../src/tools/docs.js";
 import { buildCsharp, buildGodotArtifacts } from "../../src/tools/build.js";
 import { checkNodeProperty, getScriptInfo } from "../../src/tools/csharp.js";
+import { replayInput } from "../../src/tools/replay.js";
 
 const GODOT = process.env.GODOT_TEST_BINARY ?? "";
 const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
@@ -1023,5 +1024,233 @@ nonmono("build_godot_artifacts against a NON-.NET Godot", () => {
       fs.rmSync(root, { recursive: true, force: true });
     },
     180_000
+  );
+});
+
+/**
+ * Phase 4b Task 3: replay_input's live coverage. Tier B — headless, no display — per capability
+ * matrix row P31 (headless input replay works and is deterministic). tests/tools/replay.test.ts
+ * already covers the pure summariser and the input boundary exhaustively (frame integrality, the
+ * `frames <= maxScheduledFrame` rejection, dump shape guards, newline/CR rejection, JSON marker
+ * parsing, forged-marker rejection); this file's job is only the live path — proving replay.gd
+ * genuinely does what the summariser assumes when run against a real binary.
+ *
+ * Fixture: `move_right` bound to physical_keycode 68 (KEY_D, ASCII 'D'), and a Player.gd attached
+ * to the scene root (Node2D, so `dump: [{node: "."}]` reads its own properties directly) that
+ * counts `_input` calls (`input_events`), counts frames the action is held (`action_frames`), and
+ * moves `position.x += 10` per held frame. Each test builds its own fresh project via
+ * `freshProject`/`writeReplayFixture` so none of these cases share mutable state or depend on run
+ * order (Phase 3's lesson: a shared-fixture test that isn't self-sufficient crashed under `-t`
+ * and cascaded under `--sequence.shuffle`).
+ *
+ * The `[input]` section below is deliberately NOT the `{"class": "InputEventKey", ...}` dict
+ * layout `setInputAction` (src/tools/project-config.ts) writes and tests/tools/project-config.test.ts
+ * pins character-for-character. Probed live for this task: that dict layout — reproduced both by
+ * hand and via `setInputAction` itself, and even copied verbatim from the real fixture
+ * tests/fixtures/scenes/project.godot.txt — loads (`InputMap.has_action` is true) but
+ * `InputMap.action_get_events()` comes back EMPTY, so replay.gd reports every scheduled event as
+ * `action_has_no_events` and nothing in this file could ever pass. Godot's project-settings
+ * loader only reconstructs a real InputEventKey from the `Object(InputEventKey,"prop":val,...)`
+ * literal syntax; a plain JSON-shaped dictionary is read back as an inert Dictionary, never
+ * converted to an InputEvent. Confirmed live: `Object(InputEventKey,"physical_keycode":68,...)`
+ * below round-trips through a real Godot process as
+ * `InputEventKey: keycode=68 (D), ... physical=true, ... pressed=false`, non-empty. This looks
+ * like a genuine, pre-existing defect in `setInputAction`'s output (it writes project.godot text
+ * that Godot's own editor would never produce, and that never actually binds a working
+ * action) — out of scope to fix here (Task 3 is replay_input's live coverage only, and
+ * project-config.ts / its pinned test are untouched), so it is used here in its known-working
+ * form and the defect is recorded in task-3-report.md rather than silently worked around.
+ */
+function writeReplayFixture(root: string): void {
+  writeProjectGodot(
+    root,
+    'run/main_scene="res://Main.tscn"\n\n' +
+      "[input]\n\n" +
+      "move_right={\n" +
+      '"deadzone": 0.5,\n' +
+      '"events": [Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"",' +
+      '"device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,' +
+      '"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":68,"key_label":0,' +
+      '"unicode":0,"location":0,"echo":false,"script":null)\n' +
+      "]\n" +
+      "}\n"
+  );
+  fs.writeFileSync(
+    path.join(root, "Main.tscn"),
+    '[gd_scene load_steps=2 format=3]\n\n' +
+      '[ext_resource type="Script" path="res://Player.gd" id="1"]\n\n' +
+      '[node name="Player" type="Node2D"]\n' +
+      'script = ExtResource("1")\n'
+  );
+  fs.writeFileSync(
+    path.join(root, "Player.gd"),
+    "extends Node2D\n\n" +
+      "var input_events := 0\n" +
+      "var action_frames := 0\n" +
+      "var explicitly_null = null\n" +
+      'var pipey := "a|b|c"\n\n' +
+      "func _input(event: InputEvent) -> void:\n" +
+      '\tif event.is_action("move_right"):\n' +
+      "\t\tinput_events += 1\n\n" +
+      "func _process(_delta: float) -> void:\n" +
+      '\tif Input.is_action_pressed("move_right"):\n' +
+      "\t\taction_frames += 1\n" +
+      "\t\tposition.x += 10\n"
+  );
+}
+
+d("replay_input against a real Godot binary (Phase 4b Task 3, P31-P34)", () => {
+  it(
+    "P32 regression — a synthesized event drives BOTH action-state polling AND _input, not just polling",
+    async () => {
+      const root = freshProject("replay-p32");
+      writeReplayFixture(root);
+
+      const report = await replayInput(root, {
+        schedule: [
+          { frame: 2, action: "move_right", pressed: true },
+          { frame: 6, action: "move_right", pressed: false },
+        ],
+        frames: 10,
+        dump: [{ node: ".", properties: ["position", "input_events"] }],
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(true);
+      const position = report.state.find((s) => s.property === "position");
+      const inputEvents = report.state.find((s) => s.property === "input_events");
+      expect(position).toMatchObject({ present: true, value: '"(40.0, 0.0)"' });
+      // This is the load-bearing assertion, and the whole reason this test is the most valuable
+      // one in this phase: Input.action_press() ALSO updates action state, so the position
+      // assertion above would pass even against that convenient-but-wrong API — measured
+      // `input_calls: 0` for it (P32, docs/capability-matrix.md, and the module doc on
+      // src/tools/replay.ts). Only a real InputEvent synthesized from the action's bound events
+      // and fed through Input.parse_input_event() reaches _input at all, which is what this
+      // asserts: input_events must be 2 (one press, one release), not 0.
+      expect(inputEvents).toMatchObject({ present: true, value: "2" });
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "identical schedules produce equal event/state dumps (measured byte-identical across four separate runs)",
+    async () => {
+      const root = freshProject("replay-determinism");
+      writeReplayFixture(root);
+
+      const schedule = [
+        { frame: 2, action: "move_right", pressed: true },
+        { frame: 6, action: "move_right", pressed: false },
+      ];
+      const dump = [{ node: ".", properties: ["position", "input_events", "action_frames"] }];
+
+      const first = await replayInput(root, { schedule, frames: 10, dump, binary: GODOT, timeoutMs: 30_000 });
+      const second = await replayInput(root, { schedule, frames: 10, dump, binary: GODOT, timeoutMs: 30_000 });
+
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(true);
+      expect(second.events).toEqual(first.events);
+      expect(second.state).toEqual(first.state);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    60_000
+  );
+
+  it(
+    "P33 — an explicitly-null property, a never-declared property, and a real property are distinguishable, and a pipe-bearing String round-trips verbatim",
+    async () => {
+      const root = freshProject("replay-p33");
+      writeReplayFixture(root);
+
+      const report = await replayInput(root, {
+        schedule: [{ frame: 2, action: "move_right", pressed: true }],
+        frames: 5,
+        dump: [{ node: ".", properties: ["explicitly_null", "never_declared_property", "pipey"] }],
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      const nul = report.state.find((s) => s.property === "explicitly_null");
+      const absent = report.state.find((s) => s.property === "never_declared_property");
+      const pipey = report.state.find((s) => s.property === "pipey");
+
+      // Both an explicitly-null and a never-declared property read as null through get(); only
+      // `present` separates them. Collapsing this would tell a caller who typo'd a property name
+      // that their property exists and is null, rather than that it does not exist at all.
+      expect(nul).toMatchObject({ present: true, value: "null" });
+      expect(absent).toMatchObject({ present: false, value: null, type: null });
+      expect(nul!.present).not.toBe(absent!.present);
+
+      // Pipe-safety live guard: the wire format is one JSON object per line (Critical #1/#2 in
+      // this phase's review), so a "|" inside a real String property must round-trip verbatim
+      // rather than being truncated with a fabricated type.
+      expect(pipey).toMatchObject({ present: true, value: '"a|b|c"', type: "String" });
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "an unknown action is reported delivered:false with ok:false, not silently ignored",
+    async () => {
+      const root = freshProject("replay-unknown-action");
+      writeReplayFixture(root);
+
+      const report = await replayInput(root, {
+        schedule: [{ frame: 2, action: "totally_unknown_action_xyz", pressed: true }],
+        frames: 5,
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(false);
+      expect(report.events).toEqual([
+        { frame: 2, action: "totally_unknown_action_xyz", pressed: true, delivered: false },
+      ]);
+      expect(report.findings.length).toBeGreaterThan(0);
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "a dump naming a nonexistent node fails distinctly (NODE_NOT_FOUND) from an absent property on a real node",
+    async () => {
+      const root = freshProject("replay-missing-node");
+      writeReplayFixture(root);
+
+      const report = await replayInput(root, {
+        schedule: [{ frame: 2, action: "move_right", pressed: true }],
+        frames: 5,
+        dump: [
+          { node: "Ghost", properties: ["position"] },
+          { node: ".", properties: ["never_declared_property"] },
+        ],
+        binary: GODOT,
+        timeoutMs: 30_000,
+      });
+
+      expect(report.ok).toBe(false);
+      const nodeFindings = report.findings.filter((f) => f.code === "NODE_NOT_FOUND");
+      expect(nodeFindings.length).toBe(1);
+      expect(nodeFindings[0].message).toMatch(/Ghost/);
+
+      const ghostEntry = report.state.find((s) => s.node === "Ghost");
+      const absentEntry = report.state.find((s) => s.node === "." && s.property === "never_declared_property");
+      // Distinct sentinel: a missing NODE reports property "<no_node>", never confused with a
+      // real node's own genuinely-absent property (which reports its own real property name and
+      // produces no NODE_NOT_FOUND finding at all).
+      expect(ghostEntry).toMatchObject({ present: false, property: "<no_node>" });
+      expect(absentEntry).toMatchObject({ present: false, property: "never_declared_property" });
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
   );
 });
