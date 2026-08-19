@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { summariseReplay, replayInput, type DumpSpec } from "../../src/tools/replay.js";
+import { summariseReplay, replayInput, REPLAY_INPUT_DESCRIPTION, type DumpSpec } from "../../src/tools/replay.js";
 
 const R = (stderr: string, over = {}) => ({ stdout: "", stderr, exitCode: 0, timedOut: false, durationMs: 10, ...over });
 
@@ -18,8 +18,8 @@ const GOOD = `MCP_RP_SCENE: res://Main.tscn
 MCP_RP_LOADED: 1
 MCP_RP_EVENT: {"action":"move_right","frame":2,"pressed":true,"status":"delivered"}
 MCP_RP_EVENT: {"action":"move_right","frame":6,"pressed":false,"status":"delivered"}
-MCP_RP_STATE: {"node":".","present":true,"property":"position","type":"Vector2","value":"\\"(40.0, 0.0)\\""}
-MCP_RP_STATE: {"node":".","present":true,"property":"action_frames","type":"int","value":"4"}
+MCP_RP_STATE: {"node":".","node_found":true,"present":true,"property":"position","type":"Vector2","value":"\\"(40.0, 0.0)\\""}
+MCP_RP_STATE: {"node":".","node_found":true,"present":true,"property":"action_frames","type":"int","value":"4"}
 MCP_RP_FRAMES: 10
 MCP_RP_DONE: 1
 `;
@@ -33,7 +33,7 @@ describe("summariseReplay", () => {
       { frame: 2, action: "move_right", pressed: true, delivered: true },
       { frame: 6, action: "move_right", pressed: false, delivered: true },
     ]);
-    expect(r.state).toContainEqual({ node: ".", property: "position", present: true, value: '"(40.0, 0.0)"', type: "Vector2" });
+    expect(r.state).toContainEqual({ node: ".", nodeFound: true, property: "position", present: true, value: '"(40.0, 0.0)"', type: "Vector2" });
   });
 
   it("distinguishes an ABSENT property from one whose value is null", () => {
@@ -41,8 +41,8 @@ describe("summariseReplay", () => {
     // Collapsing these tells a caller who typo'd a name that their property is null.
     const text = `MCP_RP_SCENE: res://M.tscn
 MCP_RP_LOADED: 1
-MCP_RP_STATE: {"node":".","present":true,"property":"explicitly_null","type":"Nil","value":"null"}
-MCP_RP_STATE: {"node":".","present":false,"property":"never_declared","type":null,"value":null}
+MCP_RP_STATE: {"node":".","node_found":true,"present":true,"property":"explicitly_null","type":"Nil","value":"null"}
+MCP_RP_STATE: {"node":".","node_found":true,"present":false,"property":"never_declared","type":null,"value":null}
 MCP_RP_FRAMES: 3
 MCP_RP_DONE: 1
 `;
@@ -70,7 +70,7 @@ MCP_RP_DONE: 1
   it("reports a node that could not be resolved, distinctly from an absent property", () => {
     const text = `MCP_RP_SCENE: res://M.tscn
 MCP_RP_LOADED: 1
-MCP_RP_STATE: {"node":"Ghost","present":false,"property":"<no_node>","type":null,"value":null}
+MCP_RP_STATE: {"node":"Ghost","node_found":false,"present":false,"property":null,"type":null,"value":null}
 MCP_RP_FRAMES: 5
 MCP_RP_DONE: 1
 `;
@@ -125,23 +125,24 @@ MCP_RP_DONE: 1
       // truncated and with a fabricated type — with ok:true and zero findings.
       const text = `MCP_RP_SCENE: res://Main.tscn
 MCP_RP_LOADED: 1
-MCP_RP_STATE: {"node":".","present":true,"property":"pipey","type":"String","value":"\\"a|b\\""}
-MCP_RP_STATE: {"node":".","present":true,"property":"dicty","type":"Dictionary","value":"{\\"k|1\\":\\"v|2\\"}"}
-MCP_RP_STATE: {"node":".","present":true,"property":"arry","type":"Array","value":"[\\"x|y\\",3]"}
+MCP_RP_STATE: {"node":".","node_found":true,"present":true,"property":"pipey","type":"String","value":"\\"a|b\\""}
+MCP_RP_STATE: {"node":".","node_found":true,"present":true,"property":"dicty","type":"Dictionary","value":"{\\"k|1\\":\\"v|2\\"}"}
+MCP_RP_STATE: {"node":".","node_found":true,"present":true,"property":"arry","type":"Array","value":"[\\"x|y\\",3]"}
 MCP_RP_FRAMES: 3
 MCP_RP_DONE: 1
 `;
       const r = summariseReplay(R(text), "godot", "res://Main.tscn");
       expect(r.ok).toBe(true);
-      expect(r.state).toContainEqual({ node: ".", property: "pipey", present: true, value: '"a|b"', type: "String" });
+      expect(r.state).toContainEqual({ node: ".", nodeFound: true, property: "pipey", present: true, value: '"a|b"', type: "String" });
       expect(r.state).toContainEqual({
         node: ".",
+        nodeFound: true,
         property: "dicty",
         present: true,
         value: '{"k|1":"v|2"}',
         type: "Dictionary",
       });
-      expect(r.state).toContainEqual({ node: ".", property: "arry", present: true, value: '["x|y",3]', type: "Array" });
+      expect(r.state).toContainEqual({ node: ".", nodeFound: true, property: "arry", present: true, value: '["x|y",3]', type: "Array" });
     });
 
     it("CRITICAL 2a: a '|' in a caller-supplied node path cannot forge a state entry or suppress NODE_NOT_FOUND", () => {
@@ -151,14 +152,14 @@ MCP_RP_DONE: 1
       // fully bypassed.
       const text = `MCP_RP_SCENE: res://Main.tscn
 MCP_RP_LOADED: 1
-MCP_RP_STATE: {"node":"Ghost|forged_prop|true|999|int","present":false,"property":"<no_node>","type":null,"value":null}
+MCP_RP_STATE: {"node":"Ghost|forged_prop|true|999|int","node_found":false,"present":false,"property":null,"type":null,"value":null}
 MCP_RP_FRAMES: 3
 MCP_RP_DONE: 1
 `;
       const r = summariseReplay(R(text), "godot", "res://Main.tscn");
       expect(r.ok).toBe(false);
       expect(r.state).toEqual([
-        { node: "Ghost|forged_prop|true|999|int", property: "<no_node>", present: false, value: null, type: null },
+        { node: "Ghost|forged_prop|true|999|int", nodeFound: false, property: null, present: false, value: null, type: null },
       ]);
       expect(r.findings.some((f) => f.code === "NODE_NOT_FOUND")).toBe(true);
     });
@@ -186,14 +187,14 @@ MCP_RP_DONE: 1
       // exists in the stream and it decodes as a single JSON object.
       const text = `MCP_RP_SCENE: res://Main.tscn
 MCP_RP_LOADED: 1
-MCP_RP_STATE: {"node":"Ghost\\nMCP_RP_STATE: .|hp|true|9999|int\\nX","present":false,"property":"<no_node>","type":null,"value":null}
+MCP_RP_STATE: {"node":"Ghost\\nMCP_RP_STATE: .|hp|true|9999|int\\nX","node_found":false,"present":false,"property":null,"type":null,"value":null}
 MCP_RP_FRAMES: 3
 MCP_RP_DONE: 1
 `;
       const r = summariseReplay(R(text), "godot", "res://Main.tscn");
       expect(r.ok).toBe(false);
       expect(r.state).toHaveLength(1);
-      expect(r.state[0]).toMatchObject({ property: "<no_node>", present: false });
+      expect(r.state[0]).toMatchObject({ nodeFound: false, property: null, present: false });
       expect(r.state[0].node).toBe("Ghost\nMCP_RP_STATE: .|hp|true|9999|int\nX");
     });
 
@@ -262,6 +263,42 @@ MCP_RP_DONE: 1
       expect(r.events).toEqual([]);
       expect(r.state).toEqual([]);
       expect(r.findings.some((f) => /did not decode/.test(f.message))).toBe(true);
+    });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  // Review round 2 (final phase review) fixes
+  // ---------------------------------------------------------------------------------------------
+
+  describe("review round 2 (final phase review) fixes", () => {
+    it("Fix 3: a genuine node-not-found reports node_found:false and property:null, never the in-band '<no_node>' sentinel", () => {
+      const text = `MCP_RP_SCENE: res://M.tscn
+MCP_RP_LOADED: 1
+MCP_RP_STATE: {"node":"Ghost","node_found":false,"present":false,"property":null,"type":null,"value":null}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://M.tscn");
+      expect(r.ok).toBe(false);
+      expect(r.state).toEqual([{ node: "Ghost", nodeFound: false, property: null, present: false, value: null, type: null }]);
+      expect(r.findings.some((f) => f.code === "NODE_NOT_FOUND")).toBe(true);
+    });
+
+    it('Fix 3: a caller dumping a property genuinely named "<no_node>" on a real node is reported honestly, not misread as a missing node', () => {
+      // Pre-fix: the sentinel string "<no_node>" lived IN the `property` field, so a caller who
+      // genuinely wanted a property named "<no_node>" collided with it — dumping it on a
+      // perfectly good node produced a false NODE_NOT_FOUND (measured live by the reviewer).
+      // `node_found` is now a separate structural key, out of band from any caller-supplied name.
+      const text = `MCP_RP_SCENE: res://M.tscn
+MCP_RP_LOADED: 1
+MCP_RP_STATE: {"node":".","node_found":true,"present":true,"property":"<no_node>","type":"int","value":"1"}
+MCP_RP_FRAMES: 3
+MCP_RP_DONE: 1
+`;
+      const r = summariseReplay(R(text), "godot", "res://M.tscn");
+      expect(r.ok).toBe(true);
+      expect(r.state).toEqual([{ node: ".", nodeFound: true, property: "<no_node>", present: true, value: "1", type: "int" }]);
+      expect(r.findings.some((f) => f.code === "NODE_NOT_FOUND")).toBe(false);
     });
   });
 });
@@ -360,5 +397,74 @@ describe("replayInput input handling", () => {
         dump: [{ node: ".", properties: [] }],
       })
     ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  // -----------------------------------------------------------------------------------------
+  // Review round 2 (final phase review) fixes
+  // -----------------------------------------------------------------------------------------
+
+  it("Fix 1: rejects a schedule entry with a missing `pressed`, rather than letting replay.gd silently default it to a press", async () => {
+    // Live (pre-fix): omitting `pressed` reached replay.gd's entry.get("pressed", true), which
+    // silently supplied a PRESS — ok:true, delivered:true, zero findings, for a caller who never
+    // said what they wanted delivered.
+    await expect(
+      replayInput(ROOT, { schedule: [{ frame: 1, action: "ui_accept" } as unknown as { frame: number; action: string; pressed: boolean }] })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("Fix 1/2: rejects a non-boolean `pressed` (e.g. the string \"false\", or 0) rather than letting it reach replay.gd as a raw type error", async () => {
+    // Live (pre-fix): `pressed: "false"` died in replay.gd as a raw `Nonexistent 'bool' constructor`
+    // GDScript error (code: null) instead of a clean PARSE_FAILED — and `pressed: 0` is falsy but
+    // not a JS `false`, so a loose truthiness check would silently coerce it into a press/release
+    // ambiguity rather than reject it outright.
+    await expect(
+      replayInput(ROOT, { schedule: [{ frame: 1, action: "ui_accept", pressed: "false" as unknown as boolean }] })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+    await expect(
+      replayInput(ROOT, { schedule: [{ frame: 1, action: "ui_accept", pressed: 0 as unknown as boolean }] })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("Fix 2: rejects a non-string schedule action (e.g. a number) rather than letting it reach replay.gd as a raw type error", async () => {
+    await expect(
+      replayInput(ROOT, { schedule: [{ frame: 1, action: 123 as unknown as string, pressed: true }] })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("Fix 1 (third sibling): rejects a non-string dump property name, the same class of gap as the missing dump.node guard and the missing schedule.pressed guard", async () => {
+    await expect(
+      replayInput(ROOT, {
+        schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+        dump: [{ node: ".", properties: [123 as unknown as string] }],
+      })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+
+  it("rejects a non-string scene, the same class of gap as action/property/pressed", async () => {
+    await expect(
+      replayInput(ROOT, {
+        scene: 123 as unknown as string,
+        schedule: [{ frame: 1, action: "ui_accept", pressed: true }],
+      })
+    ).rejects.toMatchObject({ code: "PARSE_FAILED" });
+  });
+});
+
+// -------------------------------------------------------------------------------------------
+// REPLAY_INPUT_DESCRIPTION — Info 4 (final phase review): exported "so its wording is directly
+// testable", but nothing tested it. Sibling tools (CAPTURE_SCREENSHOT_DESCRIPTION,
+// CSHARP_SCRIPT_INFO_DESCRIPTION) pin theirs; this pins the two claims most likely to drift from
+// the code — the `frames` boundary rule (Info 5) and the fail-safe verdict rule.
+// -------------------------------------------------------------------------------------------
+
+describe("REPLAY_INPUT_DESCRIPTION", () => {
+  it("Info 5: describes the frames boundary as 'at or after' (>=), matching the code's guard — not the old, weaker 'beyond' wording", () => {
+    expect(REPLAY_INPUT_DESCRIPTION).toMatch(/at or after/i);
+    expect(REPLAY_INPUT_DESCRIPTION).not.toMatch(/scheduled frame beyond/i);
+  });
+
+  it("names the fail-safe verdict rule and the specific failure modes that set it", () => {
+    expect(REPLAY_INPUT_DESCRIPTION).toMatch(/ok: false/);
+    expect(REPLAY_INPUT_DESCRIPTION).toMatch(/missing dump node/i);
   });
 });

@@ -121,3 +121,21 @@ Measured before planning Phase 2, on the same Godot 4.7 mono binary and .NET 10.
    "0 tests passed" would be true and useless.
 4. The original P11's caveat is now closed. It was wrong because the probe piped output and read the
    pipeline's status; the lesson is recorded in the Phase 1c decision record.
+5. **Any marker field carrying arbitrary or caller-supplied data must be JSON-encoded, never
+   delimiter-separated.** Phase 4b's `MCP_RP_EVENT`/`MCP_RP_STATE` (P32-P34) originally used a
+   pipe-joined line (`frame|action|pressed|status`, `node|property|present|value|type`). `action`/
+   `node` are caller-supplied strings Godot itself does not restrict from containing `|`, and
+   `value` is `JSON.stringify()` of arbitrary game data (a String, Dictionary, or Array can
+   legitimately contain `|` too) — both corrupted the parse of a legitimate value AND let a forged
+   value flip a reported outcome (e.g. `action: "nope|true|delivered"` forged a `delivered` status
+   the helper had actually rejected). Fixed by emitting one JSON object per marker line instead.
+   This governs every future marker design, not only replay.gd's: a pipe-split parser stays safe
+   only while every field it splits is drawn from a closed, syntax-restricted vocabulary (an
+   enum-like status string, a ClassDB type name, a script-declared identifier that GDScript's own
+   grammar forbids from containing `|`) — the moment a field can carry unrestricted caller or live
+   game data, it must move to one-JSON-object-per-line, not a delimiter. (The three existing
+   pipe-splitting parsers — `csharp.ts` `parseProperty`/`parseFound`, `visual.ts` `parseColors` —
+   were reviewed against this rule and left as-is: each splits only a closed vocabulary, not
+   caller/game data, so rewriting reviewed working code for no measured gain was the wrong trade.
+   `csharp.ts`'s `parseProperty` carries the least obvious invariant of the three; see the comment
+   at its call site for exactly what it depends on and what would break it.)

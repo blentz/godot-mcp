@@ -84,7 +84,15 @@ func _dump_state() -> void:
 			# Review round 1, CRITICAL #2: `node_path` is caller data too (Godot permits "|" in a
 			# real node NAME, so even reordering the old pipe-joined fields could not have made
 			# this field safe) — same JSON-object fix as MCP_RP_EVENT above.
-			printerr("MCP_RP_STATE: ", JSON.stringify({"node": node_path, "property": "<no_node>", "present": false, "value": null, "type": null}))
+			#
+			# Review round 2 (final phase review), Fix 3: `node_found` is now a STRUCTURAL key, out
+			# of band from `property` — the sentinel string "<no_node>" used to live IN `property`,
+			# which collided with a caller who genuinely wanted to dump a property actually named
+			# "<no_node>" (measured live: it produced a false NODE_NOT_FOUND for a perfectly good
+			# node). Same reasoning as the Critical #1/#2 pipe-delimiter fix: never encode control
+			# information in a field that also carries caller data. `property` is `null` here —
+			# there is no property being read when the node itself could not be resolved.
+			printerr("MCP_RP_STATE: ", JSON.stringify({"node": node_path, "node_found": false, "property": null, "present": false, "value": null, "type": null}))
 			continue
 		for prop in spec.get("properties", []):
 			var name := String(prop)
@@ -92,7 +100,7 @@ func _dump_state() -> void:
 			# them, so presence is reported explicitly rather than inferred from value.
 			var present: bool = name in target
 			if not present:
-				printerr("MCP_RP_STATE: ", JSON.stringify({"node": node_path, "property": name, "present": false, "value": null, "type": null}))
+				printerr("MCP_RP_STATE: ", JSON.stringify({"node": node_path, "node_found": true, "property": name, "present": false, "value": null, "type": null}))
 				continue
 			var v = target.get(name)
 			# Review round 1, CRITICAL #1: `value` is JSON.stringify(v) on ARBITRARY user/game
@@ -104,7 +112,7 @@ func _dump_state() -> void:
 			# delimited line) means the outer JSON.stringify below escapes it — no amount of "|"
 			# inside `v`'s own serialization can produce a byte sequence that looks like a field
 			# boundary to the outer parse.
-			printerr("MCP_RP_STATE: ", JSON.stringify({"node": node_path, "property": name, "present": true, "value": JSON.stringify(v), "type": type_string(typeof(v))}))
+			printerr("MCP_RP_STATE: ", JSON.stringify({"node": node_path, "node_found": true, "property": name, "present": true, "value": JSON.stringify(v), "type": type_string(typeof(v))}))
 
 func _process(_delta: float) -> bool:
 	_n += 1

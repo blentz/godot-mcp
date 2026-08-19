@@ -1243,11 +1243,13 @@ d("replay_input against a real Godot binary (Phase 4b Task 3, P31-P34)", () => {
 
       const ghostEntry = report.state.find((s) => s.node === "Ghost");
       const absentEntry = report.state.find((s) => s.node === "." && s.property === "never_declared_property");
-      // Distinct sentinel: a missing NODE reports property "<no_node>", never confused with a
-      // real node's own genuinely-absent property (which reports its own real property name and
-      // produces no NODE_NOT_FOUND finding at all).
-      expect(ghostEntry).toMatchObject({ present: false, property: "<no_node>" });
-      expect(absentEntry).toMatchObject({ present: false, property: "never_declared_property" });
+      // Distinct STRUCTURAL field (review round 2, Fix 3): a missing NODE reports nodeFound:false
+      // and property:null, never confused with a real node's own genuinely-absent property (which
+      // reports nodeFound:true, its own real property name, and produces no NODE_NOT_FOUND finding
+      // at all). Previously this was an in-band sentinel string ("<no_node>") living IN `property`,
+      // which collided with a caller who genuinely wanted to dump a property named "<no_node>".
+      expect(ghostEntry).toMatchObject({ nodeFound: false, present: false, property: null });
+      expect(absentEntry).toMatchObject({ nodeFound: true, present: false, property: "never_declared_property" });
 
       fs.rmSync(root, { recursive: true, force: true });
     },

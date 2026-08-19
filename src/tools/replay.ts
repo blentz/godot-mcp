@@ -115,9 +115,19 @@ export interface ReplayEvent {
 
 export interface StateEntry {
   node: string;
-  property: string;
+  /** Review round 2 (final phase review), Fix 3: whether `node` itself was resolved in the scene,
+   * as a STRUCTURAL key separate from `property`. Before this field existed, an unresolved node
+   * was reported by writing the sentinel string `"<no_node>"` INTO `property` — which collided
+   * with a caller who genuinely wanted to dump a property actually named `<no_node>` (measured
+   * live: it produced a false NODE_NOT_FOUND for a perfectly good node). Same reasoning as the
+   * Task 1 Critical #1/#2 pipe-delimiter fix: control information must never live in a field that
+   * also carries caller-supplied data. */
+  nodeFound: boolean;
+  /** The property name that was read, or `null` when `nodeFound` is `false` — there is no property
+   * being read when the node itself could not be resolved. */
+  property: string | null;
   /** P33: whether the property genuinely exists on the node (`name in target`), kept distinct from
-   * whether `value` merely reads as null. */
+   * whether `value` merely reads as null. Always `false` when `nodeFound` is `false`. */
   present: boolean;
   /** The raw `JSON.stringify()` text replay.gd printed, verbatim — e.g. a Vector2 comes through as
    * the STRING `"(20.0, 0.0)"`, not a structured object (P33). Always `null` when `present` is
@@ -281,10 +291,12 @@ function buildUndeliveredEventFinding(scenePath: string, ev: ReplayEvent, status
   };
 }
 
-/** A `dump` node path that `get_node_or_null()` could not resolve — distinct BY MARKER VALUE
- * (`property` reads the sentinel `<no_node>`) from a property that genuinely does not exist on a
- * node that WAS found. Collapsing the two would send a caller hunting for a typo in the wrong
- * name — matching validate_node_property's node-vs-property distinction on the sibling tool. */
+/** A `dump` node path that `get_node_or_null()` could not resolve — distinct BY THE STRUCTURAL
+ * `nodeFound` FIELD (review round 2, Fix 3 — previously the sentinel string `<no_node>` lived IN
+ * `property`, which collided with a caller who genuinely wanted to dump a property actually named
+ * `<no_node>`) from a property that genuinely does not exist on a node that WAS found. Collapsing
+ * the two would send a caller hunting for a typo in the wrong name — matching
+ * validate_node_property's node-vs-property distinction on the sibling tool. */
 function buildNodeNotFoundFinding(scenePath: string, nodePath: string): Finding {
   return {
     severity: "error",
@@ -364,12 +376,15 @@ function parseEvent(raw: string): { event: ReplayEvent; status: string } | null 
 }
 
 /** Parses one MCP_RP_STATE marker value — a single JSON object,
- * `{"node":s,"property":s,"present":b,"value":s|null,"type":s|null}` (Critical #1/#2's fix: no
- * longer a pipe-joined line, since `value` is `JSON.stringify()` of arbitrary game data and
- * `node`/`property` are caller/scene data, none of which a delimiter can safely carry). Returns
- * `null` (never throws) for anything that doesn't decode as that exact shape. P33: `value`/`type`
- * are only meaningful when `present` is `true` — replay.gd always prints them `null` otherwise,
- * and this parser never invents a value when they are absent from the object. */
+ * `{"node":s,"node_found":b,"property":s|null,"present":b,"value":s|null,"type":s|null}` (Critical
+ * #1/#2's fix: no longer a pipe-joined line, since `value` is `JSON.stringify()` of arbitrary game
+ * data and `node`/`property` are caller/scene data, none of which a delimiter can safely carry).
+ * Returns `null` (never throws) for anything that doesn't decode as that exact shape. P33:
+ * `value`/`type` are only meaningful when `present` is `true` — replay.gd always prints them
+ * `null` otherwise, and this parser never invents a value when they are absent from the object.
+ * Review round 2, Fix 3: `node_found` is required (a genuine marker always carries it) and
+ * `property` is nullable — replay.gd prints `property: null` exactly when `node_found` is `false`,
+ * since there is no property being read when the node itself could not be resolved. */
 function parseState(raw: string): StateEntry | null {
   let obj: unknown;
   try {
@@ -381,7 +396,8 @@ function parseState(raw: string): StateEntry | null {
   const o = obj as Record<string, unknown>;
   if (
     typeof o.node !== "string" ||
-    typeof o.property !== "string" ||
+    typeof o.node_found !== "boolean" ||
+    !(o.property === null || typeof o.property === "string") ||
     typeof o.present !== "boolean" ||
     !(o.value === null || typeof o.value === "string") ||
     !(o.type === null || typeof o.type === "string")
@@ -390,7 +406,8 @@ function parseState(raw: string): StateEntry | null {
   }
   return {
     node: o.node,
-    property: o.property,
+    nodeFound: o.node_found,
+    property: o.property as string | null,
     present: o.present,
     value: o.value as string | null,
     type: o.type as string | null,
@@ -508,10 +525,12 @@ export function summariseReplay(result: RunResult, command: string, scenePath: s
               continue;
             }
             state.push(entry);
-            // The <no_node> sentinel (see replay.gd's _dump_state) is replay.gd's own marker for
-            // "this dump target could not be resolved" — distinct from an absent property, which
-            // reports a real, existing node with present:false instead.
-            if (!entry.present && entry.property === "<no_node>") {
+            // Review round 2, Fix 3: `nodeFound` is a structural field, out of band from
+            // `property` — replay.gd's own marker for "this dump target could not be resolved",
+            // distinct from an absent property (which reports a real, existing node with
+            // present:false instead). No longer keyed off a sentinel VALUE in `property`, which
+            // used to collide with a caller genuinely naming a property `<no_node>`.
+            if (!entry.nodeFound) {
               hasMissingNode = true;
               findings.push(buildNodeNotFoundFinding(scenePath, entry.node));
             }
@@ -640,6 +659,18 @@ export async function replayInput(projectRoot: string, opts: ReplayOptions): Pro
           `clamped downstream.`
       );
     }
+    // Review round 2 (final phase review), Fix 2: `NO_NEWLINE_RE.test()` coerces its argument via
+    // `ToString`, so a non-string `action` (e.g. `123`) used to slide straight past this check as
+    // "123" and reach replay.gd, which died on a raw `Nonexistent 'bool' constructor`-class GDScript
+    // error — reported honestly (nothing was fabricated), but not as the clean PARSE_FAILED every
+    // other malformed input in this function gets. Checked BEFORE the newline test, which is what
+    // would otherwise silently coerce it.
+    if (typeof entry.action !== "string") {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `schedule action must be a string naming an InputMap action; got ${JSON.stringify(entry.action)}.`
+      );
+    }
     if (!NO_NEWLINE_RE.test(entry.action)) {
       // Review round 1, Info 4: interpolating the raw string here means a `\r` is consumed when the
       // message is rendered (a terminal, a log line) — `"a\rb"` prints as `"ab"`, naming a value the
@@ -649,6 +680,21 @@ export async function replayInput(projectRoot: string, opts: ReplayOptions): Pro
         `schedule action ${JSON.stringify(entry.action)} must not contain a newline or carriage ` +
           `return: it is echoed into replay.gd's marker stream, and a newline there can forge extra ` +
           `marker lines.`
+      );
+    }
+    // Review round 2 (final phase review), Fix 1: `pressed` had NO type guard at all — omitting it
+    // reached replay.gd's own `entry.get("pressed", true)`, which silently supplied a PRESS
+    // (measured live: ok:true, delivered:true, zero findings, for a caller who never said what they
+    // wanted delivered). A non-boolean explicit value (e.g. the string "false", or `0`) is the exact
+    // sibling of Fix 2's `action` gap and dies the same raw-GDScript-error way. Both are closed by
+    // one strict `typeof` check, which also catches the missing case (`typeof undefined !==
+    // "boolean"`).
+    if (typeof entry.pressed !== "boolean") {
+      throw new GodotMcpError(
+        "PARSE_FAILED",
+        `schedule entry for action ${JSON.stringify(entry.action)} must have a boolean \`pressed\`; ` +
+          `got ${JSON.stringify(entry.pressed)}. Omitting it is not a safe default — replay.gd would ` +
+          `otherwise silently supply a press.`
       );
     }
   }
@@ -734,6 +780,16 @@ export async function replayInput(projectRoot: string, opts: ReplayOptions): Pro
       );
     }
     for (const property of spec.properties) {
+      // Review round 2 (final phase review), Fix 1's "check for a third sibling": `property`, like
+      // `schedule[].action` (Fix 2), is only ever run through `NO_NEWLINE_RE.test()`, which coerces
+      // a non-string via ToString rather than rejecting it. Same class of gap, same fix.
+      if (typeof property !== "string") {
+        throw new GodotMcpError(
+          "PARSE_FAILED",
+          `dump property on node ${JSON.stringify(spec.node)} must be a string; got ` +
+            `${JSON.stringify(property)}.`
+        );
+      }
       if (!NO_NEWLINE_RE.test(property)) {
         throw new GodotMcpError(
           "PARSE_FAILED",
@@ -745,6 +801,15 @@ export async function replayInput(projectRoot: string, opts: ReplayOptions): Pro
     }
   }
 
+  // Review round 2 (final phase review): the same class of gap once more — `opts.scene` reaches
+  // `.startsWith()` a few lines below, and without a `typeof` guard a non-string value used to
+  // reach that call as a raw, uninformative `TypeError`, not a `GodotMcpError`.
+  if (opts.scene !== undefined && typeof opts.scene !== "string") {
+    throw new GodotMcpError(
+      "PARSE_FAILED",
+      `scene must be a string naming a scene path; got ${JSON.stringify(opts.scene)}.`
+    );
+  }
   if (opts.scene !== undefined && !NO_NEWLINE_RE.test(opts.scene)) {
     throw new GodotMcpError(
       "PARSE_FAILED",
@@ -812,8 +877,10 @@ export const REPLAY_INPUT_DESCRIPTION =
     "must be a defined InputMap action, and each event is synthesized as a real InputEvent so it " +
     "reaches both Input.is_action_pressed() polling AND _input()/_unhandled_input() (a bare " +
     "Input.action_press() would not). `frames` is the total run length and defaults to one past the " +
-    "latest scheduled frame; any scheduled frame beyond it is rejected rather than silently never " +
-    "firing. `dump` optionally reads back named properties from named nodes after the run completes, " +
+    "latest scheduled frame; a scheduled frame at or after `frames` is rejected — not only because " +
+    "it would never fire, but because replay.gd dumps state in the SAME iteration an action's " +
+    "events are emitted, so even the boundary frame's effect could never be observed in `dump`. " +
+    "`dump` optionally reads back named properties from named nodes after the run completes, " +
     "distinguishing a property that genuinely does not exist from one whose value is null. `scene` " +
     "defaults to project.godot's application/run/main_scene when omitted, and must resolve inside " +
     "the project. Fail-safe: an undelivered scheduled action, a missing dump node, an unrecoverable " +

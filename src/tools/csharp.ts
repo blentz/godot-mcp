@@ -244,7 +244,21 @@ function buildInfoAmbiguousFinding(scriptPath: string, markerName: string, count
 }
 
 /** Parses one `MCP_INFO_PROP:` marker value, formatted by script_info.gd as
- * `name|typeId|hint|typeString`, into a ScriptMember. */
+ * `name|typeId|hint|typeString`, into a ScriptMember.
+ *
+ * Phase 4b final review, recorded convention (see docs/capability-matrix.md's "Design
+ * consequences" #5): this pipe-split parser is safe ONLY because `name` here is
+ * `d.get("name")` from `scr.get_script_property_list()` (script_info.gd line ~18/30) — the
+ * SCRIPT's own SOURCE-DECLARED member list (its `@export var` names and its one class-name
+ * category header), each of which is a GDScript identifier and therefore syntactically
+ * incapable of containing `|` (GDScript's own lexer forbids `|` in an identifier). It is NOT
+ * an instance's `get_property_list()` (which can include dynamically-added properties — via
+ * `set()`/`set_meta()`, or a Dictionary-backed export — whose names Godot does NOT restrict to
+ * identifier syntax) and must never be repointed at one without re-deriving this safety
+ * argument from scratch: switching the source to any API that can report a caller/game-supplied
+ * or dynamic name breaks this invariant exactly the way replay.gd's `MCP_RP_EVENT`/`MCP_RP_STATE`
+ * broke before their Critical #1/#2 fix (this file's `type` field is likewise a ClassDB/Variant
+ * type name, not free-form data, for the same reason). */
 function parseProperty(raw: string): ScriptMember {
   const [name = "", typeId = "0", hint = "0", type = ""] = raw.split("|");
   return { name, type, typeId: Number(typeId) || 0, hint: Number(hint) || 0 };
