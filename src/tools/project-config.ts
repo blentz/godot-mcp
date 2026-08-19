@@ -150,16 +150,48 @@ export async function listInputActions(
 }
 
 /**
- * A single input event bound to an action. Scope is deliberately narrow: `InputEventKey` by
- * `physical_keycode` is the only class whose Godot 4.7 ConfigFile serialization has been
- * observed (read from a real project.godot, and confirmed against Godot 4.7.1's own ConfigFile
- * writer). Every other class — InputEventJoypadButton, InputEventMouseButton,
- * InputEventJoypadMotion, etc. — is refused by `setInputAction` rather than guessed; guessing at
- * an unobserved serialization is exactly what deferred this tool in the first place.
+ * A single input event bound to an action. Scope is deliberately narrow: `InputEventKey` is the
+ * only class whose Godot 4.7 ConfigFile serialization has been observed — confirmed against a
+ * real Godot 4.7-stable binary from both directions: reading a project.godot Godot itself wrote via
+ * `ConfigFile.set_value(...).save(...)`, and loading a project this tool wrote back into a live
+ * `InputMap` (docs/capability-matrix.md P35). Every other class — InputEventJoypadButton,
+ * InputEventMouseButton, InputEventJoypadMotion, etc. — is refused by `setInputAction` rather
+ * than guessed; guessing at an unobserved serialization is exactly what deferred this tool in
+ * the first place, and is exactly how P35's defect (see below) shipped for InputEventKey itself.
+ *
+ * All fields but `class` are optional; anything the caller omits defaults to what Godot's own
+ * ConfigFile writer produces for a freshly-constructed `InputEventKey` (P35), NOT to whatever a
+ * caller might guess — see `defaultedEvent`.
  */
 export interface InputEventSpec {
   class: "InputEventKey";
+  keycode?: number;
+  physical_keycode?: number;
+  alt_pressed?: boolean;
+  shift_pressed?: boolean;
+  ctrl_pressed?: boolean;
+  meta_pressed?: boolean;
+}
+
+/** `InputEventSpec` with every optional field defaulted, per P35's measured Godot defaults. */
+interface ResolvedInputEvent {
+  keycode: number;
   physical_keycode: number;
+  alt_pressed: boolean;
+  shift_pressed: boolean;
+  ctrl_pressed: boolean;
+  meta_pressed: boolean;
+}
+
+function defaultedEvent(ev: InputEventSpec): ResolvedInputEvent {
+  return {
+    keycode: ev.keycode ?? 0,
+    physical_keycode: ev.physical_keycode ?? 0,
+    alt_pressed: ev.alt_pressed ?? false,
+    shift_pressed: ev.shift_pressed ?? false,
+    ctrl_pressed: ev.ctrl_pressed ?? false,
+    meta_pressed: ev.meta_pressed ?? false,
+  };
 }
 
 export interface InputActionSpec {
@@ -181,41 +213,67 @@ function formatFloat(n: number): string {
 }
 
 /**
- * Render one event's field lines (no surrounding braces), keys in the alphabetical order Godot's
- * ConfigFile writer sorts a Dictionary's keys into — confirmed against Godot 4.7.1 by writing the
- * same event with fields set in a different order and observing identical, sorted output.
+ * Render one event as Godot's Variant `Object(...)` literal — the ONLY shape Godot's ConfigFile
+ * parser reconstructs an `InputEventKey` from (P35). Field name AND order are copied verbatim
+ * from a real Godot 4.7-stable binary's own `ConfigFile` writer output (both directions: probing
+ * `ConfigFile.set_value(...).save(...)` directly, and reading a project.godot Godot itself
+ * wrote); nothing here is inferred. The whole object is one line — no internal newlines, unlike
+ * the old (broken) per-field-per-line dict shape this replaces.
+ *
+ * `device` is fixed at `-1` (Godot's conventional "any device" value) rather than copied from
+ * the probe verbatim: the probe's freshly-constructed `InputEventKey` reported `device: 16`,
+ * which turned out to be this environment's ambient input-device count, not a stable default —
+ * setting `device = -1` explicitly on the same probe writes `"device":-1` and Godot loads it
+ * back fine (action_get_events()[0].device == -1). No evidence favors any other fixed value.
  */
-function renderEventFields(ev: InputEventSpec): string[] {
-  return [
-    `"class": "${ev.class}",`,
-    `"physical_keycode": ${ev.physical_keycode},`,
-    `"resource_local_to_scene": false`,
-  ];
+function renderEventObject(ev: InputEventSpec): string {
+  const r = defaultedEvent(ev);
+  return (
+    `Object(${ev.class},` +
+    `"resource_local_to_scene":false,` +
+    `"resource_name":"",` +
+    `"device":-1,` +
+    `"window_id":0,` +
+    `"alt_pressed":${r.alt_pressed},` +
+    `"shift_pressed":${r.shift_pressed},` +
+    `"ctrl_pressed":${r.ctrl_pressed},` +
+    `"meta_pressed":${r.meta_pressed},` +
+    `"pressed":false,` +
+    `"keycode":${r.keycode},` +
+    `"physical_keycode":${r.physical_keycode},` +
+    `"key_label":0,` +
+    `"unicode":0,` +
+    `"location":0,` +
+    `"echo":false,` +
+    `"script":null)`
+  );
 }
 
 /**
  * Render the `"events": [...]` line(s). An empty array stays on one line (`"events": []`), as
- * Godot writes it. With events present, each dict opens with `{` at the end of the previous
- * line and closes with `}` immediately followed by `, {` for the next element on the SAME
- * line — confirmed against Godot 4.7.1's own ConfigFile writer for a two-event action; every
- * observed real project.godot only had one event per action, so the single-event shape is
- * pinned by that corpus and the multi-event shape by this direct probe.
+ * Godot writes it (unaffected by the P35 fix — the element shape only matters when there is at
+ * least one element). With events present: the FIRST `Object(...)` opens on the same line as
+ * `"events": [`; each SUBSEQUENT event gets its own line starting with `, ` immediately followed
+ * by its `Object(...)` (not a trailing comma on the previous line); the closing `]` sits alone on
+ * its own final line. Confirmed against a real Godot 4.7-stable binary's own ConfigFile writer for a
+ * two-event action (`ConfigFile.set_value("input", "move_up", {"deadzone":0.5,"events":[ev1,
+ * ev2]}).save(...)`); a three-or-more-event case was never probed, so do not assume this
+ * generalizes past two without probing it for real.
  */
 function renderEventsLines(events: InputEventSpec[]): string[] {
   if (events.length === 0) return [`"events": []`];
-  const lines: string[] = [`"events": [{`];
-  events.forEach((ev, i) => {
-    lines.push(...renderEventFields(ev));
-    if (i < events.length - 1) lines.push(`}, {`);
-  });
-  lines.push(`}]`);
+  const lines: string[] = [`"events": [${renderEventObject(events[0])}`];
+  for (let i = 1; i < events.length; i++) lines.push(`, ${renderEventObject(events[i])}`);
+  lines.push(`]`);
   return lines;
 }
 
 /**
  * Render an input action's full value text — everything after `name=` — exactly as Godot's
- * ConfigFile writer emits it: the value opens on the assignment line with `{`, every nested
- * brace/bracket opens at end-of-line, and continuation lines are not indented. Throws
+ * ConfigFile writer emits it: the value opens on the assignment line with `{`, the `"events"` key
+ * holds `Object(InputEventKey,...)` Variant literals per P35 (NOT the `{"class": ...}` dict shape
+ * this function used to emit, which Godot writes with zero events and cannot read back at all —
+ * see docs/capability-matrix.md P35), and continuation lines are not indented. Throws
  * PARSE_FAILED, naming the class, for any event whose class is not InputEventKey.
  */
 function renderInputActionValue(action: InputActionSpec, ending: "\n" | "\r\n"): string {
@@ -412,8 +470,19 @@ export function registerProjectConfigTools(server: McpServer): void {
       'Event class. Only "InputEventKey" is currently supported; any other class is refused ' +
         "with PARSE_FAILED rather than guessed at, since its serialization has not been observed."
     ),
-    physical_keycode: z.number().int().describe(
-      "Godot Key enum value for the physical key, e.g. 87 for W, 4194305 for Escape."
+    keycode: z.number().int().optional().describe(
+      "Godot Key enum value for the localized (layout-dependent) key, e.g. 65 for A. Defaults to " +
+        "0 (unset), matching a freshly-constructed InputEventKey."
+    ),
+    physical_keycode: z.number().int().optional().describe(
+      "Godot Key enum value for the physical key, e.g. 87 for W, 4194305 for Escape. Defaults to " +
+        "0 (unset) if `keycode` is given instead."
+    ),
+    alt_pressed: z.boolean().optional().describe("Requires Alt held. Defaults to false."),
+    shift_pressed: z.boolean().optional().describe("Requires Shift held. Defaults to false."),
+    ctrl_pressed: z.boolean().optional().describe("Requires Ctrl held. Defaults to false."),
+    meta_pressed: z.boolean().optional().describe(
+      "Requires Meta/Cmd/Super held. Defaults to false."
     ),
   });
 
@@ -422,10 +491,11 @@ export function registerProjectConfigTools(server: McpServer): void {
     {
       description:
         "Create or replace an input action's key bindings, writing Godot's exact ConfigFile layout for " +
-        '"[input]" entries. Scope is deliberately narrow: only InputEventKey events (by physical_keycode) ' +
-        "are supported; any other event class is refused rather than guessed at. Creates the [input] " +
-        "section if needed. Reading actions bound to unsupported classes (via list_input_actions) is " +
-        "unaffected — only writing them is refused.",
+        '"[input]" entries (the `Object(InputEventKey,...)` Variant literal Godot actually reads back ' +
+        "into a live InputMap, not a JSON-style dict). Scope is deliberately narrow: only InputEventKey " +
+        "events (by keycode, physical_keycode, and/or modifier keys) are supported; any other event " +
+        "class is refused rather than guessed at. Creates the [input] section if needed. Reading actions " +
+        "bound to unsupported classes (via list_input_actions) is unaffected — only writing them is refused.",
       inputSchema: {
         name: z.string().describe('Action name, e.g. "move_up".'),
         events: z.array(inputEventSchema).describe(

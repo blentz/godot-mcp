@@ -27,6 +27,7 @@ import { getClassDoc } from "../../src/tools/docs.js";
 import { buildCsharp, buildGodotArtifacts } from "../../src/tools/build.js";
 import { checkNodeProperty, getScriptInfo } from "../../src/tools/csharp.js";
 import { replayInput } from "../../src/tools/replay.js";
+import { setInputAction } from "../../src/tools/project-config.js";
 
 const GODOT = process.env.GODOT_TEST_BINARY ?? "";
 const hasGodot = GODOT !== "" && fs.existsSync(GODOT);
@@ -1250,6 +1251,135 @@ d("replay_input against a real Godot binary (Phase 4b Task 3, P31-P34)", () => {
       // which collided with a caller who genuinely wanted to dump a property named "<no_node>".
       expect(ghostEntry).toMatchObject({ nodeFound: false, present: false, property: null });
       expect(absentEntry).toMatchObject({ nodeFound: true, present: false, property: "never_declared_property" });
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+});
+
+/**
+ * P35 regression coverage for `set_input_action` (src/tools/project-config.ts) against a real
+ * Godot binary — this is the case that shipped broken: the tool reported success, the file
+ * parsed, and `InputMap.has_action()` returned true, while `InputMap.action_get_events()` came
+ * back EMPTY (zero bound events, an action that can never fire) because the old code wrote a
+ * JSON-style `{"class": "InputEventKey", ...}` dict, a shape Godot's ConfigFile parser never
+ * reconstructs an InputEvent from. A test that only checked the file's TEXT would have passed
+ * against that broken code (has_action would still stringify to a plausible-looking value in the
+ * raw text) — every assertion below is instead against a live InputMap loaded by spawning the
+ * real binary against a project this tool actually wrote, via scripts/probe/probe_input_action.gd.
+ */
+d("set_input_action against a real Godot binary (P35)", () => {
+  function runProbe(root: string, action: string): Record<string, string> {
+    const scriptPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "..",
+      "scripts",
+      "probe",
+      "probe_input_action.gd"
+    );
+    const run = spawnSync(GODOT, ["--headless", "--path", root, "--script", scriptPath], {
+      encoding: "utf8",
+      env: { ...process.env, MCP_ACTION: action },
+      timeout: 30_000,
+    });
+    const out: Record<string, string> = {};
+    for (const line of run.stdout.split("\n")) {
+      const m = /^(MCP_[A-Z0-9_]+): (.*)$/.exec(line);
+      if (m) out[m[1]] = m[2];
+    }
+    return out;
+  }
+
+  it(
+    "a written single-event action loads into a live InputMap with a matching physical_keycode (the P35 defect, fixed)",
+    async () => {
+      const root = freshProject("input-action-p35-single");
+      writeProjectGodot(root);
+
+      await setInputAction(root, "jump", { events: [{ class: "InputEventKey", physical_keycode: 32 }] }, false);
+
+      const probe = runProbe(root, "jump");
+      expect(probe.MCP_HAS_ACTION).toBe("true");
+      // This is the load-bearing assertion the shipped defect always failed: has_action was true
+      // even when action_get_events came back empty (P35).
+      expect(probe.MCP_EVENT_COUNT).toBe("1");
+      expect(probe.MCP_EVENT_0_PHYSICAL).toBe("32");
+      expect(probe.MCP_EVENT_0_DEVICE).toBe("-1");
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "a written two-event action loads both events into a live InputMap, in order", async () => {
+      const root = freshProject("input-action-p35-two");
+      writeProjectGodot(root);
+
+      await setInputAction(
+        root,
+        "move_up",
+        {
+          events: [
+            { class: "InputEventKey", physical_keycode: 87 },
+            { class: "InputEventKey", physical_keycode: 4194320 }, // KEY_UP
+          ],
+        },
+        false
+      );
+
+      const probe = runProbe(root, "move_up");
+      expect(probe.MCP_HAS_ACTION).toBe("true");
+      expect(probe.MCP_EVENT_COUNT).toBe("2");
+      expect(probe.MCP_EVENT_0_PHYSICAL).toBe("87");
+      expect(probe.MCP_EVENT_1_PHYSICAL).toBe("4194320");
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "keycode and modifier fields the caller supplies actually reach the live InputMap (previously silently dropped)",
+    async () => {
+      const root = freshProject("input-action-p35-keycode");
+      writeProjectGodot(root);
+
+      await setInputAction(
+        root,
+        "shifted_a",
+        { events: [{ class: "InputEventKey", keycode: 65, shift_pressed: true, ctrl_pressed: true }] },
+        false
+      );
+
+      const probe = runProbe(root, "shifted_a");
+      expect(probe.MCP_HAS_ACTION).toBe("true");
+      expect(probe.MCP_EVENT_COUNT).toBe("1");
+      expect(probe.MCP_EVENT_0_KEYCODE).toBe("65");
+      expect(probe.MCP_EVENT_0_PHYSICAL).toBe("0");
+      expect(probe.MCP_EVENT_0_SHIFT).toBe("true");
+      expect(probe.MCP_EVENT_0_CTRL).toBe("true");
+      expect(probe.MCP_EVENT_0_ALT).toBe("false");
+      expect(probe.MCP_EVENT_0_META).toBe("false");
+
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+    30_000
+  );
+
+  it(
+    "an action with zero events loads with has_action true and action_get_events empty (not the P35 defect — a genuine no-events action, requested as such)",
+    async () => {
+      const root = freshProject("input-action-p35-empty");
+      writeProjectGodot(root);
+
+      await setInputAction(root, "unbound", { events: [] }, false);
+
+      const probe = runProbe(root, "unbound");
+      expect(probe.MCP_HAS_ACTION).toBe("true");
+      expect(probe.MCP_EVENT_COUNT).toBe("0");
 
       fs.rmSync(root, { recursive: true, force: true });
     },

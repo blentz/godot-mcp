@@ -187,13 +187,20 @@ describe("listInputActions", () => {
 });
 
 describe("setInputAction", () => {
+  // P35 (docs/capability-matrix.md): Godot's ConfigFile parser does NOT rebuild an InputEventKey
+  // from a JSON-style dict like `{"class": "InputEventKey", "physical_keycode": 87}` — that shape
+  // loads with InputMap.has_action() true but action_get_events().size() == 0, i.e. it can never
+  // fire. The only shape Godot reads back is the Variant `Object(InputEventKey,...)` literal,
+  // confirmed against a real Godot 4.7-stable binary from both directions: probing
+  // `ConfigFile.set_value("input", "move_up", {"deadzone": 0.5, "events": [InputEventKey.new()]})
+  // .save(...)` directly, and loading a project written in this exact shape into a live InputMap
+  // (action_get_events()[0].physical_keycode matched, .device == -1). Field order and the literal
+  // "device":-1 (not the probe's ambient default, which was environment-dependent and NOT a
+  // stable Godot default) are both taken from that probe verbatim.
   const EXACT = `{
 "deadzone": 0.5,
-"events": [{
-"class": "InputEventKey",
-"physical_keycode": 87,
-"resource_local_to_scene": false
-}]
+"events": [Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":87,"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)
+]
 }`;
 
   it("emits Godot's exact ConfigFile layout for a new action, character for character", async () => {
@@ -202,43 +209,30 @@ describe("setInputAction", () => {
     expect(text).toContain(`move_up=${EXACT}\n`);
   });
 
-  // Godot 4.7.1's own ConfigFile writer, probed directly (`ConfigFile.set_value("input", "move_up",
-  // {"deadzone": 0.5, "events": [{"class": "InputEventKey", "physical_keycode": 87,
-  // "resource_local_to_scene": false}, {"class": "InputEventKey", "physical_keycode": 265,
-  // "resource_local_to_scene": false}]}).save(...)`) produced this literal output for a two-event
-  // action — no real project.godot with more than one event per action was available, so this is
-  // the only source of truth for the multi-event shape:
+  // Same real Godot 4.7-stable binary, probed with a two-event action
+  // (`ConfigFile.set_value("input", "move_up", {"deadzone": 0.5, "events": [ev1, ev2]}).save(...)`
+  // with ev1.physical_keycode = 87, ev2.physical_keycode = 265, both device = -1) produced:
   //
   //   move_up={
   //   "deadzone": 0.5,
-  //   "events": [{
-  //   "class": "InputEventKey",
-  //   "physical_keycode": 87,
-  //   "resource_local_to_scene": false
-  //   }, {
-  //   "class": "InputEventKey",
-  //   "physical_keycode": 265,
-  //   "resource_local_to_scene": false
-  //   }]
+  //   "events": [Object(InputEventKey,...,"physical_keycode":87,...,"script":null)
+  //   , Object(InputEventKey,...,"physical_keycode":265,...,"script":null)
+  //   ]
   //   }
   //
-  // The closing "}" of one event is immediately followed by ", {" opening the next event ON THE
-  // SAME LINE — not a new line, and not indented. This is pinned below character for character.
+  // The FIRST event's Object(...) opens on the same line as `"events": [`. Each SUBSEQUENT event
+  // gets its OWN line starting with ", " immediately followed by its Object(...) — not a trailing
+  // comma on the previous line. The closing "]" sits alone on its own final line. This is pinned
+  // below character for character; loading this exact project back into a live InputMap confirmed
+  // both events' physical_keycode and device round-trip.
   //
-  // A three-or-more-event case was never probed. If Godot's writer does anything other than
-  // repeating the same "}, {" separator between each pair of events, that is unverified — do not
-  // assume this two-event shape generalizes past two without probing it for real.
+  // A three-or-more-event case was never probed. Do not assume this two-event shape generalizes
+  // past two without probing it for real.
   const TWO_EVENT_EXACT = `{
 "deadzone": 0.5,
-"events": [{
-"class": "InputEventKey",
-"physical_keycode": 87,
-"resource_local_to_scene": false
-}, {
-"class": "InputEventKey",
-"physical_keycode": 265,
-"resource_local_to_scene": false
-}]
+"events": [Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":87,"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)
+, Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":265,"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)
+]
 }`;
 
   it("emits the exact multi-event layout probed from the real Godot 4.7.1 binary, character for character", async () => {
@@ -303,7 +297,7 @@ describe("setInputAction", () => {
       await setInputAction(bareRoot, "jump", { events: [{ class: "InputEventKey", physical_keycode: 32 }] }, false);
       const actions = await listInputActions(bareRoot);
       expect(actions.map((a) => a.name)).toEqual(["jump"]);
-      expect(actions[0].raw).toContain('"physical_keycode": 32');
+      expect(actions[0].raw).toContain('"physical_keycode":32');
       const text = fs.readFileSync(path.join(bareRoot, "project.godot"), "utf8");
       expect(text).toContain("[input]");
     } finally {
@@ -316,7 +310,32 @@ describe("setInputAction", () => {
     const actions = await listInputActions(root);
     expect(actions.map((a) => a.name)).toEqual(["move_left"]);
     expect(actions[0].raw).toContain('"deadzone": 0.7');
-    expect(actions[0].raw).toContain('"physical_keycode": 65');
+    expect(actions[0].raw).toContain('"physical_keycode":65');
+  });
+
+  it("includes caller-supplied keycode and modifier booleans in the written event (previously dropped)", async () => {
+    // Regression for the P35 defect: the old code's InputEventSpec had no `keycode` field at
+    // all, so a caller-supplied keycode was silently dropped from the output no matter what was
+    // asked for. Modifiers were never supported either.
+    await setInputAction(
+      root,
+      "shifted_a",
+      {
+        events: [
+          { class: "InputEventKey", keycode: 65, shift_pressed: true, ctrl_pressed: true },
+        ],
+      },
+      false
+    );
+    const actions = await listInputActions(root);
+    const shiftedA = actions.find((a) => a.name === "shifted_a");
+    expect(shiftedA?.raw).toContain('"keycode":65');
+    expect(shiftedA?.raw).toContain('"shift_pressed":true');
+    expect(shiftedA?.raw).toContain('"ctrl_pressed":true');
+    // Unspecified physical_keycode and other modifiers default to Godot's own defaults.
+    expect(shiftedA?.raw).toContain('"physical_keycode":0');
+    expect(shiftedA?.raw).toContain('"alt_pressed":false');
+    expect(shiftedA?.raw).toContain('"meta_pressed":false');
   });
 
   it("removes an action by passing null", async () => {
