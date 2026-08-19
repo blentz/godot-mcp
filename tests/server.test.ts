@@ -58,6 +58,11 @@ const EXPECTED_TOOLS = [
   "validate_node_property",
   "capture_screenshot",
   "replay_input",
+  "editor_state",
+  "get_selected_node",
+  "live_scene_tree",
+  "open_scene_in_editor",
+  "execute_editor_script",
 ];
 
 /**
