@@ -17,7 +17,7 @@ function handshakePath(projectRoot: string): string {
 }
 
 /**
- * Reads and parses the editor bridge handshake file written by the addon (Task 1). Returns null
+ * Reads and parses the editor bridge handshake file written by the godot_mcp addon. Returns null
  * for anything short of a well-formed handshake — missing file, unreadable file, malformed JSON,
  * or JSON that isn't a handshake object — rather than throwing, so callers get one uniform "not
  * available" signal to build the TIER_UNAVAILABLE error from.
@@ -52,8 +52,10 @@ export function readHandshake(projectRoot: string): BridgeHandshake | null {
 function noHandshakeError(projectRoot: string): GodotMcpError {
   return new GodotMcpError(
     "TIER_UNAVAILABLE",
-    `No editor bridge handshake found at ${handshakePath(projectRoot)}. Launch the Godot editor ` +
-      `with the godot_mcp addon enabled for this project — it writes this file on startup.`
+    `No editor bridge handshake found at ${handshakePath(projectRoot)}. Copy addon/godot_mcp/ ` +
+      `into this project's addons/ directory, enable it (Project Settings > Plugins, or ` +
+      `[editor_plugins] in project.godot), then launch the Godot editor for this project — it ` +
+      `writes this file on startup. See README.md for the full install steps.`
   );
 }
 
@@ -68,41 +70,69 @@ function staleHandshakeError(projectRoot: string): GodotMcpError {
 }
 
 /**
- * Type-checks and newline-rejects every string field of an op request before it is JSON-encoded
- * onto the wire. A newline inside e.g. the op name or an eval'd code string could otherwise be
- * mistaken by a naive reader for a line boundary; JSON-encoding already prevents that for THIS
- * protocol (the whole request is one JSON object per line), but rejecting embedded newlines up
- * front keeps the caller's intent unambiguous and catches accidental multi-line input early.
+ * Distinct from every other bridge rejection: the socket connected and the request was written,
+ * so the editor was reachable — it simply did not reply within the budget, most likely because
+ * it is still executing the caller's own request (e.g. a long `eval`). Callers must NOT treat
+ * this the same as "no editor" (TIER_UNAVAILABLE tells an agent to go launch one, which is the
+ * wrong remedy here) and must NOT discard whatever the request was trying to accomplish — see
+ * `src/tools/editor.ts`, which catches this specifically to build a real report with
+ * `timedOut: true` instead of failing the whole tool call.
  */
-function assertWireSafeString(name: string, value: unknown): void {
+export class BridgeTimeoutError extends Error {
+  constructor(
+    public readonly op: string,
+    public readonly timeoutMs: number
+  ) {
+    super(
+      `Bridge request "${op}" timed out after ${timeoutMs}ms waiting for a reply. The editor ` +
+        `process was reachable and may still be executing the request.`
+    );
+    this.name = "BridgeTimeoutError";
+  }
+}
+
+/**
+ * Type-checks every string field of an op request before it is JSON-encoded onto the wire, and
+ * rejects an embedded newline UNLESS the field is named in `allowNewlines`.
+ *
+ * M2: a newline inside a request string does NOT corrupt the wire — JSON.stringify escapes it as
+ * the two characters `\` `n`, which never reaches the framing layer (one JSON object per line),
+ * verified live. The ban still earns its place for fields like `op` and `path`, which have no
+ * legitimate reason to contain one and where rejecting it early catches accidental garbage input.
+ * `code` (arbitrary multi-line GDScript) is the one field that legitimately needs newlines, and
+ * banning it drove callers toward joining statements with `;`, which GDScript folds into the
+ * PRECEDING block header and silently produces a wrong answer — see `src/tools/editor.ts`.
+ */
+function assertWireSafeString(name: string, value: unknown, allowNewlines: boolean): void {
   if (typeof value !== "string") {
     throw new GodotMcpError("PARSE_FAILED", `Bridge request field "${name}" must be a string, got ${typeof value}.`);
   }
-  if (value.includes("\n") || value.includes("\r")) {
+  if (!allowNewlines && (value.includes("\n") || value.includes("\r"))) {
     throw new GodotMcpError("PARSE_FAILED", `Bridge request field "${name}" must not contain a newline.`);
   }
 }
 
 /**
- * Sends one request to the editor bridge (Task 1's addon) and resolves with its parsed JSON
- * reply. The wire protocol is one JSON object per line in both directions; a reply can arrive
- * split across TCP packets mid-JSON, so data is buffered until a full line (newline-terminated)
- * is seen before parsing.
+ * Sends one request to the editor bridge and resolves with its parsed JSON reply. The wire
+ * protocol is one JSON object per line in both directions; a reply can arrive split across TCP
+ * packets mid-JSON, so data is buffered until a full line (newline-terminated) is seen before
+ * parsing.
  */
 export function bridgeRequest(
   projectRoot: string,
   op: string,
   args?: Record<string, unknown>,
-  opts?: { timeoutMs?: number }
+  opts?: { timeoutMs?: number; allowNewlinesIn?: readonly string[] }
 ): Promise<Record<string, unknown>> {
   // Validation errors reject the returned promise rather than throwing synchronously, so every
   // failure mode of this function is reachable the same way: `await bridgeRequest(...)` or
   // `.rejects`, never a try/catch around the call site itself.
   try {
-    assertWireSafeString("op", op);
+    assertWireSafeString("op", op, false);
     if (args) {
+      const allowed = new Set(opts?.allowNewlinesIn ?? []);
       for (const [k, v] of Object.entries(args)) {
-        if (typeof v === "string") assertWireSafeString(k, v);
+        if (typeof v === "string") assertWireSafeString(k, v, allowed.has(k));
       }
     }
   } catch (e) {
@@ -132,7 +162,7 @@ export function bridgeRequest(
     };
 
     const timer = setTimeout(() => {
-      finish(() => reject(new GodotMcpError("TIER_UNAVAILABLE", `Bridge request "${op}" timed out after ${timeoutMs}ms waiting for a reply.`)));
+      finish(() => reject(new BridgeTimeoutError(op, timeoutMs)));
     }, timeoutMs);
 
     socket.on("error", (err: NodeJS.ErrnoException) => {

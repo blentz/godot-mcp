@@ -1,19 +1,20 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { bridgeRequest } from "../bridge/client.js";
+import { bridgeRequest, BridgeTimeoutError } from "../bridge/client.js";
 import { GodotMcpError } from "../core/errors.js";
 import { resolveInProject } from "../core/paths.js";
 import { ok, fail, requireProjectRoot } from "./shared.js";
 import type { ToolReport, Finding } from "./report.js";
 // Reports here extend ToolReport (per the brief) but are not built with `baseReport` — that
 // helper assembles its fields from a runProcess RunResult, and every op in this file talks to the
-// editor bridge (Task 2's TCP client) instead of spawning a process. Fields are assembled directly
-// from the bridge's own reply and this file's own wall-clock timing instead.
+// editor bridge over TCP instead of spawning a process. Fields are assembled directly from the
+// bridge's own reply and this file's own wall-clock timing instead.
 
 /**
- * Task 3: the five Tier C editor tools, built on the addon (Task 1) and the bridge client
- * (Task 2). Every op here is a single request/reply round trip over `bridgeRequest` — there is no
- * process to spawn and no marker stream to parse, unlike every Tier B tool in this codebase.
+ * The five Tier C editor tools: a thin bridge over the `godot_mcp` GDScript editor addon (see
+ * README.md for install steps) via `bridgeRequest`. Every op here is a single request/reply
+ * round trip — there is no process to spawn and no marker stream to parse, unlike every Tier B
+ * tool in this codebase.
  *
  * P38 (the distinction most likely to get implemented backwards): `get_selection()` is ALWAYS
  * empty in a headless editor, because selecting a node is a UI act nothing scripted ever performs.
@@ -31,7 +32,7 @@ import type { ToolReport, Finding } from "./report.js";
  */
 
 // ---------------------------------------------------------------------------------------------
-// Narrow, defensive readers over the bridge's untyped JSON reply. The addon (Task 1) is a trusted
+// Narrow, defensive readers over the bridge's untyped JSON reply. The addon is a trusted
 // first-party component and its measured replies are exactly the shapes read below, but the reply
 // crosses a process boundary as `Record<string, unknown>` — these never trust a field's shape
 // without checking it, matching every other summariser in this codebase (visual.ts/replay.ts).
@@ -67,6 +68,26 @@ function bridgeErrorFinding(resp: Record<string, unknown>): Finding {
   };
 }
 
+/**
+ * A bridge timeout means the editor WAS reachable and simply did not reply within the budget —
+ * distinct from every other bridge failure, which means no editor was reachable at all. Unlike
+ * those, this must never discard the report: the caller gets `ok: false, timedOut: true` and a
+ * finding explaining why, exactly like every process-spawning tool in this codebase reports a
+ * timeout, instead of the whole call rejecting with a bare error the way it did before this fix
+ * (when `timedOut` was hardcoded `false` and unreachable in every one of these five reports).
+ */
+function bridgeTimeoutFinding(e: BridgeTimeoutError): Finding {
+  return {
+    severity: "error",
+    source: "godot",
+    message: e.message,
+    file: null,
+    line: null,
+    column: null,
+    code: "bridge_timeout",
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // editor_state
 // ---------------------------------------------------------------------------------------------
@@ -93,17 +114,34 @@ function buildEditorStateReport(resp: Record<string, unknown>, durationMs: numbe
   };
 }
 
-export async function getEditorState(projectRoot: string): Promise<EditorStateReport> {
+export async function getEditorState(projectRoot: string, timeoutMs?: number): Promise<EditorStateReport> {
   const start = Date.now();
-  const resp = await bridgeRequest(projectRoot, "editor_state");
-  return buildEditorStateReport(resp, Date.now() - start);
+  try {
+    const resp = await bridgeRequest(projectRoot, "editor_state", undefined, { timeoutMs });
+    return buildEditorStateReport(resp, Date.now() - start);
+  } catch (e) {
+    if (e instanceof BridgeTimeoutError) {
+      return {
+        ok: false,
+        findings: [bridgeTimeoutFinding(e)],
+        timedOut: true,
+        durationMs: Date.now() - start,
+        command: "bridge:editor_state",
+        openScenes: [],
+        edited: null,
+        godot: null,
+        pid: null,
+      };
+    }
+    throw e;
+  }
 }
 
 export const EDITOR_STATE_DESCRIPTION =
   "Reports the live state of the user's running Godot editor: which scenes are open, which one is " +
   "currently being edited, the editor's Godot version, and the bridge's process id. Requires the " +
-  "editor bridge (Task 1's addon) to be running for this project — fails with TIER_UNAVAILABLE, " +
-  "not a generic error, when no editor is reachable.";
+  "godot_mcp editor addon to be installed and enabled for this project (see README.md) — fails " +
+  "with TIER_UNAVAILABLE, not a generic error, when no editor is reachable.";
 
 // ---------------------------------------------------------------------------------------------
 // get_selected_node
@@ -125,10 +163,24 @@ function buildSelectionReport(resp: Record<string, unknown>, durationMs: number)
   };
 }
 
-export async function getSelectedNode(projectRoot: string): Promise<SelectionReport> {
+export async function getSelectedNode(projectRoot: string, timeoutMs?: number): Promise<SelectionReport> {
   const start = Date.now();
-  const resp = await bridgeRequest(projectRoot, "selection");
-  return buildSelectionReport(resp, Date.now() - start);
+  try {
+    const resp = await bridgeRequest(projectRoot, "selection", undefined, { timeoutMs });
+    return buildSelectionReport(resp, Date.now() - start);
+  } catch (e) {
+    if (e instanceof BridgeTimeoutError) {
+      return {
+        ok: false,
+        findings: [bridgeTimeoutFinding(e)],
+        timedOut: true,
+        durationMs: Date.now() - start,
+        command: "bridge:selection",
+        selected: [],
+      };
+    }
+    throw e;
+  }
 }
 
 /** P38: an empty selection is the NORMAL result in a headless editor — selecting a node in the
@@ -179,10 +231,24 @@ function buildSceneTreeReport(resp: Record<string, unknown>, durationMs: number)
   };
 }
 
-export async function getLiveSceneTree(projectRoot: string): Promise<SceneTreeReport> {
+export async function getLiveSceneTree(projectRoot: string, timeoutMs?: number): Promise<SceneTreeReport> {
   const start = Date.now();
-  const resp = await bridgeRequest(projectRoot, "scene_tree");
-  return buildSceneTreeReport(resp, Date.now() - start);
+  try {
+    const resp = await bridgeRequest(projectRoot, "scene_tree", undefined, { timeoutMs });
+    return buildSceneTreeReport(resp, Date.now() - start);
+  } catch (e) {
+    if (e instanceof BridgeTimeoutError) {
+      return {
+        ok: false,
+        findings: [bridgeTimeoutFinding(e)],
+        timedOut: true,
+        durationMs: Date.now() - start,
+        command: "bridge:scene_tree",
+        tree: [],
+      };
+    }
+    throw e;
+  }
 }
 
 export const LIVE_SCENE_TREE_DESCRIPTION =
@@ -210,15 +276,22 @@ function buildOpenSceneReport(resp: Record<string, unknown>, durationMs: number)
   };
 }
 
-/** Every string field this file sends over the wire is rejected on an embedded newline BEFORE the
- * call — matching visual.ts/replay.ts's NO_NEWLINE_RE convention. `bridgeRequest` (Task 2) also
- * rejects newlines internally, but only for values that are ALREADY typeof "string" (its own args
- * loop skips typechecking anything else) — Phase 4b found four sibling fields elsewhere in this
- * codebase that relied on a regex's silent ToString coercion to paper over a missing `typeof`
- * check, so every string field here gets its own explicit `typeof` guard first, not just a regex. */
+/** `scene` (a path, not caller data with a legitimate reason to span lines) is rejected on an
+ * embedded newline BEFORE the call — matching visual.ts/replay.ts's NO_NEWLINE_RE convention.
+ * `code` is deliberately NOT checked against this (see M2 in the phase review): a newline there
+ * is legitimate multi-line GDScript, and JSON-encoding already prevents it from corrupting the
+ * wire's framing. `bridgeRequest` also rejects newlines internally for `scene`/`path`, but only
+ * for values that are ALREADY typeof "string" (its own args loop skips typechecking anything
+ * else) — Phase 4b found four sibling fields elsewhere in this codebase that relied on a regex's
+ * silent ToString coercion to paper over a missing `typeof` check, so `scene` gets its own
+ * explicit `typeof` guard first here too, not just a regex. */
 const NO_NEWLINE_RE = /^[^\r\n]*$/;
 
-export async function openSceneInEditor(projectRoot: string, scene: string): Promise<OpenSceneReport> {
+export async function openSceneInEditor(
+  projectRoot: string,
+  scene: string,
+  timeoutMs?: number
+): Promise<OpenSceneReport> {
   if (typeof scene !== "string") {
     throw new GodotMcpError(
       "PARSE_FAILED",
@@ -241,8 +314,22 @@ export async function openSceneInEditor(projectRoot: string, scene: string): Pro
   const resScene = scene.startsWith("res://") ? scene : `res://${scene.replace(/^\/+/, "")}`;
 
   const start = Date.now();
-  const resp = await bridgeRequest(projectRoot, "open_scene", { path: resScene });
-  return buildOpenSceneReport(resp, Date.now() - start);
+  try {
+    const resp = await bridgeRequest(projectRoot, "open_scene", { path: resScene }, { timeoutMs });
+    return buildOpenSceneReport(resp, Date.now() - start);
+  } catch (e) {
+    if (e instanceof BridgeTimeoutError) {
+      return {
+        ok: false,
+        findings: [bridgeTimeoutFinding(e)],
+        timedOut: true,
+        durationMs: Date.now() - start,
+        command: "bridge:open_scene",
+        opened: null,
+      };
+    }
+    throw e;
+  }
 }
 
 export const OPEN_SCENE_IN_EDITOR_DESCRIPTION =
@@ -274,25 +361,42 @@ function buildEvalReport(resp: Record<string, unknown>, durationMs: number): Eva
   };
 }
 
-export async function executeEditorScript(projectRoot: string, code: string): Promise<EvalReport> {
+export async function executeEditorScript(
+  projectRoot: string,
+  code: string,
+  timeoutMs?: number
+): Promise<EvalReport> {
   if (typeof code !== "string") {
     throw new GodotMcpError(
       "PARSE_FAILED",
       `code must be a string of GDScript to execute; got ${typeof code}.`
     );
   }
-  if (!NO_NEWLINE_RE.test(code)) {
-    throw new GodotMcpError(
-      "PARSE_FAILED",
-      `code must not contain a newline or carriage return: the bridge wire protocol is one JSON ` +
-        `object per line, so a literal newline inside code would corrupt the request rather than ` +
-        `run as multi-line GDScript. Separate statements with \`;\` on one line instead.`
-    );
-  }
+  // M2: no newline ban here. JSON.stringify escapes an embedded newline as the two characters
+  // `\` `n`, which never reaches the wire's framing (one JSON object per line) — verified live,
+  // multi-line GDScript round-trips and executes correctly. The `;`-joined single-line workaround
+  // this used to require is actively unsafe: GDScript folds a `;`-separated statement into the
+  // PRECEDING block header, so e.g. `for i in 5: n+=1; return n` silently returns after the first
+  // iteration with `ok: true` and no error. Do not reintroduce either the ban or that advice.
 
   const start = Date.now();
-  const resp = await bridgeRequest(projectRoot, "eval", { code });
-  return buildEvalReport(resp, Date.now() - start);
+  try {
+    const resp = await bridgeRequest(projectRoot, "eval", { code }, { timeoutMs, allowNewlinesIn: ["code"] });
+    return buildEvalReport(resp, Date.now() - start);
+  } catch (e) {
+    if (e instanceof BridgeTimeoutError) {
+      return {
+        ok: false,
+        findings: [bridgeTimeoutFinding(e)],
+        timedOut: true,
+        durationMs: Date.now() - start,
+        command: "bridge:eval",
+        result: null,
+        godotError: null,
+      };
+    }
+    throw e;
+  }
 }
 
 /** This tool must be honest about what it is: it runs arbitrary, caller-supplied GDScript inside
@@ -302,13 +406,16 @@ export async function executeEditorScript(projectRoot: string, code: string): Pr
  * carried verbatim — never thrown as a tool crash and never re-worded. */
 export const EXECUTE_EDITOR_SCRIPT_DESCRIPTION =
   "Executes arbitrary GDScript inside the user's running Godot editor process, via the editor " +
-  "bridge (Task 1's addon). `code` becomes the body of a function run in-process — it can read and " +
-  "mutate live editor state, the currently open scene, and anything else reachable from GDScript, " +
-  "with the same privileges as the editor itself. This is not a sandbox. `code` must be a single " +
-  "line (no newline or carriage return): the bridge wire protocol is one JSON object per line, so " +
-  "separate statements with `;` and end with `return <expr>` to get a value back, e.g. " +
-  "\"return 21 + 21\". A GDScript compile error is a normal reported result — `ok: false`, the " +
-  "addon's own `code: \"compile_failed\"` and `godot_error` value — not a tool crash.";
+  "addon (see README.md to install it). `code` becomes the body of a function run in-process — it " +
+  "can read and mutate live editor state, the currently open scene, and anything else reachable " +
+  "from GDScript, with the same privileges as the editor itself. This is not a sandbox. `code` may " +
+  "be multiple lines; each continuation line must include its own leading indentation (the code " +
+  "runs as the body of a generated function), e.g. \"var a = 20\\n\\tvar b = 22\\n\\treturn a + b\". " +
+  "Do NOT join statements with `;` to avoid newlines — GDScript folds a `;`-joined statement into " +
+  "the preceding block header, so e.g. a `for`/`while`/`if` written that way can silently execute " +
+  "only its first iteration and still report `ok: true`. End with `return <expr>` to get a value " +
+  "back. A GDScript compile error is a normal reported result — `ok: false`, the addon's own " +
+  "`code: \"compile_failed\"` and `godot_error` value — not a tool crash.";
 
 // ---------------------------------------------------------------------------------------------
 // Registration
@@ -319,17 +426,31 @@ const PROJECT_FIELD = z
   .optional()
   .describe("Project root; defaults to discovery from the working directory. Must itself contain a project.godot.");
 
+// M3: matches replay_input's timeout_ms (replay.ts) — the bridge's 5s default is otherwise a hard
+// ceiling no caller can raise, so any editor-side operation slower than that becomes unreachable.
+const TIMEOUT_MS_FIELD = z
+  .number()
+  .int()
+  .min(1000)
+  .max(3600000)
+  .optional()
+  .describe(
+    "Maximum milliseconds to wait for the editor bridge to reply; default 5000. A timeout means " +
+      "the editor was reachable and may still be working — it is reported as `ok: false, " +
+      "timedOut: true`, not TIER_UNAVAILABLE."
+  );
+
 export function registerEditorTools(server: McpServer): void {
   server.registerTool(
     "editor_state",
     {
       description: EDITOR_STATE_DESCRIPTION,
-      inputSchema: { project: PROJECT_FIELD },
+      inputSchema: { project: PROJECT_FIELD, timeout_ms: TIMEOUT_MS_FIELD },
     },
-    async ({ project }) => {
+    async ({ project, timeout_ms }) => {
       try {
         const root = requireProjectRoot(project);
-        const report = await getEditorState(root);
+        const report = await getEditorState(root, timeout_ms);
         return ok(report);
       } catch (e) {
         return fail(e);
@@ -341,12 +462,12 @@ export function registerEditorTools(server: McpServer): void {
     "get_selected_node",
     {
       description: GET_SELECTED_NODE_DESCRIPTION,
-      inputSchema: { project: PROJECT_FIELD },
+      inputSchema: { project: PROJECT_FIELD, timeout_ms: TIMEOUT_MS_FIELD },
     },
-    async ({ project }) => {
+    async ({ project, timeout_ms }) => {
       try {
         const root = requireProjectRoot(project);
-        const report = await getSelectedNode(root);
+        const report = await getSelectedNode(root, timeout_ms);
         return ok(report);
       } catch (e) {
         return fail(e);
@@ -358,12 +479,12 @@ export function registerEditorTools(server: McpServer): void {
     "live_scene_tree",
     {
       description: LIVE_SCENE_TREE_DESCRIPTION,
-      inputSchema: { project: PROJECT_FIELD },
+      inputSchema: { project: PROJECT_FIELD, timeout_ms: TIMEOUT_MS_FIELD },
     },
-    async ({ project }) => {
+    async ({ project, timeout_ms }) => {
       try {
         const root = requireProjectRoot(project);
-        const report = await getLiveSceneTree(root);
+        const report = await getLiveSceneTree(root, timeout_ms);
         return ok(report);
       } catch (e) {
         return fail(e);
@@ -384,12 +505,13 @@ export function registerEditorTools(server: McpServer): void {
               "project root. Resolved through the project path jail; must land inside the project root."
           ),
         project: PROJECT_FIELD,
+        timeout_ms: TIMEOUT_MS_FIELD,
       },
     },
-    async ({ scene, project }) => {
+    async ({ scene, project, timeout_ms }) => {
       try {
         const root = requireProjectRoot(project);
-        const report = await openSceneInEditor(root, scene);
+        const report = await openSceneInEditor(root, scene, timeout_ms);
         return ok(report);
       } catch (e) {
         return fail(e);
@@ -404,19 +526,23 @@ export function registerEditorTools(server: McpServer): void {
       inputSchema: {
         code: z
           .string()
-          .regex(NO_NEWLINE_RE, "must not contain a newline or carriage return")
           .describe(
-            "Single line of GDScript to execute inside the editor process, e.g. \"return 21 + 21\". " +
-              "Separate multiple statements with `;` — a literal newline is refused because the " +
-              "bridge wire protocol is one JSON object per line."
+            "GDScript to execute inside the editor process, run as the body of a generated " +
+              'function, e.g. "return 21 + 21". May be multiple lines — each continuation line ' +
+              'must include its own leading indentation, e.g. "var a = 20\\n\\tvar b = 22\\n\\t' +
+              'return a + b". Do not join statements with `;` to avoid newlines: GDScript folds a ' +
+              "`;`-joined statement into the preceding block header, which silently runs only the " +
+              "first iteration of a `for`/`while` written that way. End with `return <expr>` to " +
+              "get a value back."
           ),
         project: PROJECT_FIELD,
+        timeout_ms: TIMEOUT_MS_FIELD,
       },
     },
-    async ({ code, project }) => {
+    async ({ code, project, timeout_ms }) => {
       try {
         const root = requireProjectRoot(project);
-        const report = await executeEditorScript(root, code);
+        const report = await executeEditorScript(root, code, timeout_ms);
         return ok(report);
       } catch (e) {
         return fail(e);

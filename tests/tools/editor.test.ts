@@ -3,12 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { GodotMcpError } from "../../src/core/errors.js";
+import { BridgeTimeoutError } from "../../src/bridge/client.js";
 
-// Task 3 works against a stubbed bridge client — Task 4 does the live integration. This is the
-// deliberate seam the brief calls out: these tools must be testable without launching an editor.
-vi.mock("../../src/bridge/client.js", () => ({
-  bridgeRequest: vi.fn(),
-}));
+// These tools work against a stubbed bridge client — the tier-c integration suite does the live
+// coverage. This is a deliberate seam: these tools must be testable without launching an editor.
+vi.mock("../../src/bridge/client.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/bridge/client.js")>();
+  return { ...actual, bridgeRequest: vi.fn() };
+});
 
 import { bridgeRequest } from "../../src/bridge/client.js";
 import {
@@ -43,7 +45,7 @@ describe("getEditorState", () => {
     expect(report.edited).toBeNull();
     expect(report.godot).toBe("4.7-stable (official)");
     expect(report.pid).toBe(378506);
-    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "editor_state");
+    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "editor_state", undefined, { timeoutMs: undefined });
   });
 
   it("reports the edited scene after open_scene", async () => {
@@ -86,6 +88,23 @@ describe("getEditorState", () => {
       message: expect.stringContaining("Found a bridge handshake file at"),
     });
   });
+
+  it("M3 regression: a bridge timeout is a REAL report (ok:false, timedOut:true), never a discarded/rejected call", async () => {
+    mockBridgeRequest.mockRejectedValueOnce(new BridgeTimeoutError("editor_state", 5000));
+    const report = await getEditorState(ROOT);
+    expect(report.ok).toBe(false);
+    expect(report.timedOut).toBe(true);
+    expect(report.openScenes).toEqual([]);
+    expect(report.edited).toBeNull();
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({ code: "bridge_timeout", message: expect.stringMatching(/timed out/i) })
+    );
+  });
+
+  it("still propagates a NON-timeout error (e.g. TIER_UNAVAILABLE) as a rejection, not a fabricated report", async () => {
+    mockBridgeRequest.mockRejectedValueOnce(new GodotMcpError("TIER_UNAVAILABLE", "no editor"));
+    await expect(getEditorState(ROOT)).rejects.toMatchObject({ code: "TIER_UNAVAILABLE" });
+  });
 });
 
 describe("getSelectedNode — P38", () => {
@@ -95,7 +114,7 @@ describe("getSelectedNode — P38", () => {
     expect(report.ok).toBe(true);
     expect(report.selected).toEqual([]);
     expect(report.findings).toEqual([]);
-    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "selection");
+    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "selection", undefined, { timeoutMs: undefined });
   });
 
   it("reports a non-empty selection", async () => {
@@ -126,7 +145,7 @@ describe("getLiveSceneTree", () => {
       { name: "Demo", class: "Node2D", depth: 0 },
       { name: "Child", class: "Sprite2D", depth: 1 },
     ]);
-    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "scene_tree");
+    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "scene_tree", undefined, { timeoutMs: undefined });
   });
 
   it("fails clearly, surfacing the addon's code/error verbatim, when no scene is open", async () => {
@@ -150,13 +169,13 @@ describe("openSceneInEditor", () => {
     const report = await openSceneInEditor(ROOT, "res://Demo.tscn");
     expect(report.ok).toBe(true);
     expect(report.opened).toBe("res://Demo.tscn");
-    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "open_scene", { path: "res://Demo.tscn" });
+    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "open_scene", { path: "res://Demo.tscn" }, { timeoutMs: undefined });
   });
 
   it("normalises a bare relative path to res:// before sending it to the bridge", async () => {
     mockBridgeRequest.mockResolvedValueOnce({ ok: true, opened: "res://Demo.tscn" });
     await openSceneInEditor(ROOT, "Demo.tscn");
-    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "open_scene", { path: "res://Demo.tscn" });
+    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "open_scene", { path: "res://Demo.tscn" }, { timeoutMs: undefined });
   });
 
   it("surfaces the addon's no_such_scene failure verbatim", async () => {
@@ -195,7 +214,12 @@ describe("executeEditorScript", () => {
     const report = await executeEditorScript(ROOT, "return 42");
     expect(report.ok).toBe(true);
     expect(report.result).toBe("42");
-    expect(mockBridgeRequest).toHaveBeenCalledWith(ROOT, "eval", { code: "return 42" });
+    expect(mockBridgeRequest).toHaveBeenCalledWith(
+      ROOT,
+      "eval",
+      { code: "return 42" },
+      { timeoutMs: undefined, allowNewlinesIn: ["code"] }
+    );
   });
 
   it("reports a compile failure as a normal result, NOT a tool crash, carrying code and godot_error", async () => {
@@ -213,11 +237,16 @@ describe("executeEditorScript", () => {
     );
   });
 
-  it("rejects a newline in code before ever calling the bridge", async () => {
-    await expect(executeEditorScript(ROOT, "var x = 1\nreturn x")).rejects.toMatchObject({
-      code: "PARSE_FAILED",
-    });
-    expect(mockBridgeRequest).not.toHaveBeenCalled();
+  it("M2 regression: ALLOWS a newline in code and passes it through to the bridge verbatim, unlike the old newline ban", async () => {
+    mockBridgeRequest.mockResolvedValueOnce({ ok: true, result: "42" });
+    const report = await executeEditorScript(ROOT, "var x = 20\n\tvar y = 22\n\treturn x + y");
+    expect(report.ok).toBe(true);
+    expect(mockBridgeRequest).toHaveBeenCalledWith(
+      ROOT,
+      "eval",
+      { code: "var x = 20\n\tvar y = 22\n\treturn x + y" },
+      { timeoutMs: undefined, allowNewlinesIn: ["code"] }
+    );
   });
 
   it("type-checks code rather than silently coercing a non-string", async () => {
@@ -226,6 +255,26 @@ describe("executeEditorScript", () => {
       code: "PARSE_FAILED",
     });
     expect(mockBridgeRequest).not.toHaveBeenCalled();
+  });
+
+  it("M3 regression: a BridgeTimeoutError produces a real report (ok:false, timedOut:true), not a rejected/discarded call", async () => {
+    mockBridgeRequest.mockRejectedValueOnce(new BridgeTimeoutError("eval", 5000));
+    const report = await executeEditorScript(ROOT, "return 42");
+    expect(report.ok).toBe(false);
+    expect(report.timedOut).toBe(true);
+    expect(report.result).toBeNull();
+    expect(report.findings).toContainEqual(expect.objectContaining({ code: "bridge_timeout" }));
+  });
+
+  it("threads timeout_ms through to bridgeRequest's opts", async () => {
+    mockBridgeRequest.mockResolvedValueOnce({ ok: true, result: "1" });
+    await executeEditorScript(ROOT, "return 1", 12_345);
+    expect(mockBridgeRequest).toHaveBeenCalledWith(
+      ROOT,
+      "eval",
+      { code: "return 1" },
+      { timeoutMs: 12_345, allowNewlinesIn: ["code"] }
+    );
   });
 });
 

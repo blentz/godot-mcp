@@ -3,12 +3,16 @@ import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { bridgeRequest, readHandshake } from "../../src/bridge/client.js";
+import { bridgeRequest, readHandshake, BridgeTimeoutError } from "../../src/bridge/client.js";
 
 let server: net.Server | null = null;
 afterEach(() => {
   server?.close();
   server = null;
+  // m2: beforeEach mkdtemps two directories per test; nothing removed them (198 stale
+  // /tmp/godot-mcp-bridge-* dirs measured after one review run). Remove both, unconditionally.
+  fs.rmSync(ROOT, { recursive: true, force: true });
+  fs.rmSync(EMPTY_ROOT, { recursive: true, force: true });
 });
 
 let ROOT: string;
@@ -78,6 +82,29 @@ describe("bridgeRequest", () => {
     await new Promise((res) => setTimeout(res, 100));
     expect(serverSideSocket).not.toBeNull();
     expect(serverSideSocket!.destroyed).toBe(true);
+  });
+
+  it("M3: a timeout rejects with the distinguishable BridgeTimeoutError, not a generic/TIER_UNAVAILABLE error — callers must be able to tell 'the editor was there but slow' from 'no editor'", async () => {
+    await stub(ROOT, () => {
+      /* silence */
+    });
+    await expect(bridgeRequest(ROOT, "eval", {}, { timeoutMs: 150 })).rejects.toBeInstanceOf(BridgeTimeoutError);
+  });
+
+  it("M2: does not reject a newline in a field explicitly named in allowNewlinesIn", async () => {
+    await stub(ROOT, (line, sock) => {
+      expect(JSON.parse(line).code).toBe("var a = 1\nreturn a");
+      sock.write(JSON.stringify({ ok: true }) + "\n");
+    });
+    await expect(
+      bridgeRequest(ROOT, "eval", { code: "var a = 1\nreturn a" }, { allowNewlinesIn: ["code"] })
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it("M2: still rejects a newline in a field NOT named in allowNewlinesIn", async () => {
+    await expect(bridgeRequest(ROOT, "open_scene", { path: "res://a\nres://b" })).rejects.toMatchObject({
+      code: "PARSE_FAILED",
+    });
   });
 
   it("reports TIER_UNAVAILABLE when no handshake file exists", async () => {

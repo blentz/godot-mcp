@@ -27,6 +27,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -323,6 +324,91 @@ d("Tier C — editor bridge against a real, launched Godot editor", () => {
     },
     30_000
   );
+
+  it(
+    "does not leak a peer per request across repeated calls (Critical 1 regression)",
+    async () => {
+      // peer_count() is a test-only introspection hook the addon exposes via Engine.get_meta —
+      // see plugin.gd's _enter_tree comment. It adds no capability beyond what `eval` already has.
+      const baseline = await executeEditorScript(root, 'return Engine.get_meta("godot_mcp_plugin").peer_count()');
+      expect(baseline.ok).toBe(true);
+      const baselineCount = Number(baseline.result);
+      expect(Number.isFinite(baselineCount)).toBe(true);
+
+      // Each bridgeRequest call opens a fresh socket and destroys it once the reply arrives —
+      // exactly the pattern the review measured leaking one dead peer per call forever (1 -> 27 ->
+      // 53 -> 72 across repeated cycles).
+      for (let i = 0; i < 30; i++) {
+        const resp = await bridgeRequest(root, "editor_state");
+        expect(resp.ok).toBe(true);
+      }
+      // Give a few _process frames time to run their poll-and-reap pass on the now-closed sockets.
+      await new Promise((res) => setTimeout(res, 500));
+
+      const after = await executeEditorScript(root, 'return Engine.get_meta("godot_mcp_plugin").peer_count()');
+      expect(after.ok).toBe(true);
+      const afterCount = Number(after.result);
+
+      // Old code: unreaped, so afterCount would be roughly baselineCount + 30. New code: dead
+      // peers are polled and removed every frame, so it stays close to baseline regardless of how
+      // many requests ran in between.
+      expect(afterCount).toBeLessThan(baselineCount + 10);
+    },
+    30_000
+  );
+
+  it(
+    "execute_editor_script runs multi-line GDScript, including a literal newline inside `code` (Major 2 regression)",
+    async () => {
+      const report = await executeEditorScript(root, "var a = 20\n\tvar b = 22\n\treturn a + b");
+      expect(report.ok).toBe(true);
+      expect(report.result).toBe("42");
+    },
+    30_000
+  );
+
+  it(
+    "a request split across two writes reassembles correctly instead of being discarded as bad_request (Major 1 regression)",
+    async () => {
+      const hs = readHandshake(root);
+      expect(hs).not.toBeNull();
+      const full = JSON.stringify({ token: hs!.token, op: "eval", code: "return 6*7" }) + "\n";
+
+      const reply = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const socket = new net.Socket();
+        let buf = "";
+        socket.connect(hs!.port, "127.0.0.1", () => {
+          socket.write(full.slice(0, 10));
+          setTimeout(() => socket.write(full.slice(10)), 300);
+        });
+        socket.on("data", (d) => {
+          buf += d.toString("utf-8");
+          const i = buf.indexOf("\n");
+          if (i < 0) return;
+          try {
+            resolve(JSON.parse(buf.slice(0, i)));
+          } catch (e) {
+            reject(e);
+          } finally {
+            socket.destroy();
+          }
+        });
+        socket.on("error", reject);
+      });
+
+      // Old code treated whatever bytes had arrived so far as a complete line: the first 10-byte
+      // fragment failed to parse (bad_request), and the remaining tail — now missing its opening
+      // `{` — failed too. The command never ran and the first reply was never `ok: true`.
+      expect(reply.ok).toBe(true);
+      expect(reply.result).toBe("42");
+    },
+    15_000
+  );
+
+  it("the handshake file is written 0600, not group/world-readable (Major 5 regression)", () => {
+    const stat = fs.statSync(handshakePath(root));
+    expect(stat.mode & 0o777).toBe(0o600);
+  });
 });
 
 // -------------------------------------------------------------------------------------------
@@ -388,5 +474,67 @@ d("Tier C — stale handshake after a SIGKILLed editor", () => {
       }
     },
     120_000
+  );
+});
+
+// -------------------------------------------------------------------------------------------
+// Two-editor block: needs its own dedicated pair of editors pointed at the SAME project
+// directory — the exact scenario Critical 2 was reproduced in (two windows, or a headless
+// instance alongside an interactive one, on one project). Fully self-contained.
+// -------------------------------------------------------------------------------------------
+
+d("Tier C — two editors on the same project (Critical 2 regression)", () => {
+  it(
+    "an editor that no longer owns the handshake file must not delete it on exit",
+    async () => {
+      const root = freshProject("dual");
+      installAddon(root, "tier-c-dual");
+      const editor1 = await launchEditor(root);
+      let editor2: LaunchedEditor | undefined;
+      try {
+        const hs1 = readHandshake(root);
+        expect(hs1?.pid).toBe(editor1.pid);
+
+        // A second editor on the SAME project directory. It binds a different port (P39's
+        // fallback loop) but writes the same shared handshake file.
+        editor2 = await launchEditor(root);
+
+        // Both have now written to the one handshake file; whichever wrote LAST (editor #2,
+        // since it starts strictly after #1 already has its own handshake up) is the one
+        // currently named. launchEditor can resolve as soon as the file merely EXISTS (it
+        // already does, from editor #1), so poll here for editor #2's own write specifically.
+        await pollUntil(
+          () => readHandshake(root)?.pid === editor2!.pid,
+          20_000,
+          "handshake file to be overwritten by editor #2's own write"
+        );
+        const hs2 = readHandshake(root);
+        expect(hs2?.pid).toBe(editor2.pid);
+        expect(hs2?.port).not.toBe(hs1?.port);
+
+        const stateBefore = await getEditorState(root);
+        expect(stateBefore.ok).toBe(true);
+        expect(stateBefore.pid).toBe(editor2.pid);
+
+        // C2: kill editor #1, which does NOT own the CURRENT handshake. Its _exit_tree must not
+        // delete a file whose pid names a different, still-running process — the unconditional
+        // version of this deletion was proven live to delete a still-running sibling's handshake.
+        await killAndWait(editor1.pid);
+
+        expect(fs.existsSync(handshakePath(root))).toBe(true);
+        const hsAfter = readHandshake(root);
+        expect(hsAfter?.pid).toBe(editor2.pid);
+
+        // And editor #2 remains fully reachable through the surviving handshake.
+        const stateAfter = await getEditorState(root);
+        expect(stateAfter.ok).toBe(true);
+        expect(stateAfter.pid).toBe(editor2.pid);
+      } finally {
+        await killAndWait(editor1.pid).catch(() => {});
+        if (editor2) await killAndWait(editor2.pid).catch(() => {});
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+    180_000
   );
 });
