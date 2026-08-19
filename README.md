@@ -82,7 +82,15 @@ In order:
 3. Walking up from the server process's working directory looking for `project.godot`.
 
 If none of these resolves to a directory containing `project.godot`, tools that need a project
-fail with `PROJECT_NOT_FOUND`. If your MCP client runs the server with a working directory outside
+fail with `PROJECT_NOT_FOUND`.
+
+### `GODOT_MCP_DOCS_CACHE`
+
+`godot_class_doc` and `search_classes` build a class-reference index by asking the Godot binary
+itself, which is slow enough to be worth caching. The index is written under
+`$TMPDIR/godot-mcp-docs-cache/<godot-version>/` by default; set `GODOT_MCP_DOCS_CACHE` to put it
+somewhere persistent. The cache is keyed by Godot version, so upgrading the binary builds a fresh
+index rather than serving a stale one. If your MCP client runs the server with a working directory outside
 the target project, set `GODOT_PROJECT` explicitly:
 
 ```json
